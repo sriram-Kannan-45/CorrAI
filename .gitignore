@@ -1,0 +1,27 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies & build
+web/node_modules/
+web/dist/
+
+# Local runtime data & uploaded JTL logs (privacy)
+data/
+out/
+fixtures/generated/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tsbuildinfo

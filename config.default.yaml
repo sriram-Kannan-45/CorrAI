@@ -1,0 +1,117 @@
+ingestion:
+  max_file_size_mb: 500
+
+storage:
+  max_upload_mb: 500
+  data_dir: "./data"
+
+filters:
+  include_hosts: []
+  exclude_hosts:
+    - "*google-analytics.com"
+    - "*googletagmanager.com"
+    - "*doubleclick.net"
+    - "*googlesyndication.com"
+    - "*googleadservices.com"
+    - "*facebook.net"
+    - "*connect.facebook.net"
+    - "*hotjar.com"
+    - "*segment.io"
+    - "*segment.com"
+    - "*mixpanel.com"
+    - "*amplitude.com"
+    - "*newrelic.com"
+    - "*nr-data.net"
+    - "*sentry.io"
+    - "*clarity.ms"
+  exclude_extensions:
+    - css
+    - js
+    - mjs
+    - png
+    - jpg
+    - jpeg
+    - gif
+    - svg
+    - ico
+    - woff
+    - woff2
+    - ttf
+    - eot
+    - otf
+    - map
+    - webp
+    - avif
+    - mp4
+    - webm
+  exclude_url_regex: []
+  exclude_content_types:
+    - "image/*"
+    - "font/*"
+    - "text/css"
+    - "application/javascript"
+    - "text/javascript"
+    - "application/x-javascript"
+
+alignment:
+  min_confidence: 0.8
+  fuzzy_threshold: 0.6
+
+diff:
+  min_value_length: 6
+  ignore_values:
+    - "true"
+    - "false"
+    - "null"
+    - "0"
+    - "1"
+  sensitive_field_patterns:
+    - password
+    - passwd
+    - pwd
+    - secret
+    - token
+    - authorization
+    - cookie
+    - set-cookie
+    - api_key
+    - apikey
+    - auth
+    - session
+
+correlation:
+  mask_sensitive: true
+  mask_prefix_chars: 3
+
+grouping:
+  new_tx_on_html: true
+  think_time_gap_ms: 3000
+
+naming:
+  thread_group_name: "STR01"
+  transaction_pattern: "T{nn}_{Action}"
+  sampler_pattern: "T{nn}_{seq}_{METHOD}_{path}"
+  extractor_pattern: "EX_{varName}"
+  assertion_pattern: "AS_{check}"
+  csv_pattern: "CSV_{file}"
+  timer_pattern: "TM_{Action}_ThinkTime"
+
+parameterization:
+  mode: "csv"
+  csv_filename: "data/users.csv"
+  sharing_mode: "shareMode.all"
+  recycle_on_eof: true
+  stop_on_eof: false
+
+jmx:
+  jmeter_version: "5.6.3"
+  min_think_time_ms: 0
+  round_think_time_ms: 100
+  follow_redirects: true
+  clear_cookies_each_iteration: true
+  default_threads: 1
+  default_loops: 1
+
+reporting:
+  mask_sensitive: true
+  mask_prefix_chars: 3

@@ -1,0 +1,763 @@
+import React, { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  UploadCloud,
+  CheckCircle2,
+  XCircle,
+  Copy,
+  Plus,
+  Trash2,
+  Play,
+  RotateCcw,
+} from "lucide-react";
+import { api } from "../api/client";
+import { useToast } from "../components/Toast";
+import type { Job, ReadinessReport, UserInputRow } from "../types";
+
+const STEPS = [
+  "1. Upload",
+  "2. Readiness",
+  "3. Inputs",
+  "4. Filters & Rules",
+  "5. Run",
+];
+
+const PIPELINE_STAGES = [
+  "Parsing",
+  "Filtering",
+  "Aligning",
+  "Diffing",
+  "Correlating",
+  "Building JMX",
+];
+
+const DEFAULT_EXTENSIONS = "css,js,mjs,png,jpg,jpeg,gif,svg,ico,woff,woff2,ttf,eot,otf,map,webp";
+const DEFAULT_EXCLUDE_HOSTS =
+  "*google-analytics.com,*googletagmanager.com,*doubleclick.net,*facebook.net,*hotjar.com";
+
+export function NewJobWizardPage({
+  selectedProjectId,
+  onSelectProject,
+}: {
+  selectedProjectId: string;
+  onSelectProject: (id: string) => void;
+}) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { pushToast } = useToast();
+
+  const [step, setStep] = useState(0);
+  const [run1File, setRun1File] = useState<File | null>(null);
+  const [run2File, setRun2File] = useState<File | null>(null);
+  const [inputsFile, setInputsFile] = useState<File | null>(null);
+  const [uploadPct, setUploadPct] = useState(0);
+  const [uploading, setUploading] = useState(false);
+
+  const [job, setJob] = useState<Job | null>(null);
+  const [userInputs, setUserInputs] = useState<UserInputRow[]>([]);
+  const [paramMode, setParamMode] = useState<"csv" | "udv">("csv");
+  const [detectingInputs, setDetectingInputs] = useState(false);
+  const [txNamesRaw, setTxNamesRaw] = useState("");
+  const [appHost, setAppHost] = useState("");
+
+  // Step 4 Filter & Rule states
+  const [excludeExtensions, setExcludeExtensions] = useState(DEFAULT_EXTENSIONS);
+  const [excludeHosts, setExcludeHosts] = useState(DEFAULT_EXCLUDE_HOSTS);
+  const [excludeRegex, setExcludeRegex] = useState("");
+  const [thinkGapMs, setThinkGapMs] = useState(3000);
+  const [minValLen, setMinValLen] = useState(6);
+  const [alignThreshold, setAlignThreshold] = useState(0.8);
+  const [maskSensitive, setMaskSensitive] = useState(true);
+
+  const { data: projects = [] } = useQuery({
+    queryKey: ["projects"],
+    queryFn: api.listProjects,
+  });
+
+  // Poll job while on Step 5 (index 4)
+  useEffect(() => {
+    if (step !== 4 || !job) return;
+    if (job.status === "done" || job.status === "review") {
+      navigate(`/jobs/${job.id}`);
+      return;
+    }
+    if (job.status === "failed") return;
+
+    const timer = setInterval(async () => {
+      try {
+        const fresh = await api.getJob(job.id);
+        setJob(fresh);
+        if (fresh.status === "done" || fresh.status === "review") {
+          clearInterval(timer);
+          queryClient.invalidateQueries({ queryKey: ["jobs"] });
+          navigate(`/jobs/${fresh.id}`);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 350);
+    return () => clearInterval(timer);
+  }, [step, job, navigate, queryClient]);
+
+  const handleUpload = async () => {
+    let targetPid = selectedProjectId;
+    if (!targetPid) {
+      if (projects.length > 0) {
+        targetPid = projects[0].id;
+      } else {
+        const created = await api.createProject("Default Project");
+        targetPid = created.id;
+        queryClient.invalidateQueries({ queryKey: ["projects"] });
+      }
+      onSelectProject(targetPid);
+    }
+
+    if (!run1File || !run2File) {
+      pushToast("error", "Please select both Run 1 and Run 2 XML JTL files.");
+      return;
+    }
+
+    setUploading(true);
+    setUploadPct(0);
+    try {
+      const createdJob = await api.uploadJob(targetPid, run1File, run2File, inputsFile, setUploadPct);
+      setJob(createdJob);
+      const initialInputs = (createdJob.config?.user_inputs as UserInputRow[]) || [];
+      setUserInputs(initialInputs);
+      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      setStep(1);
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleCsvTextImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const txt = String(reader.result || "");
+      const lines = txt.split(/\r?\n/).filter((l) => l.trim());
+      const rows: UserInputRow[] = [];
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(",").map((c) => c.trim());
+        if (cols[0]) {
+          rows.push({
+            field: cols[0],
+            run1_value: cols[1] || "",
+            run2_value: cols[2] || "",
+            where_used: cols[3] || "",
+          });
+        }
+      }
+      setUserInputs(rows);
+      pushToast("success", `Imported ${rows.length} input parameter rows.`);
+    };
+    reader.readAsText(file);
+  };
+
+  const resetDefaults = () => {
+    setExcludeExtensions(DEFAULT_EXTENSIONS);
+    setExcludeHosts(DEFAULT_EXCLUDE_HOSTS);
+    setExcludeRegex("");
+    setThinkGapMs(3000);
+    setMinValLen(6);
+    setAlignThreshold(0.8);
+    setMaskSensitive(true);
+    pushToast("info", "Filter & rule defaults restored.");
+  };
+
+  const detectDifferingInputs = async () => {
+    if (!job) return;
+    setDetectingInputs(true);
+    try {
+      const detected = await api.suggestInputs(job.id);
+      if (detected.length > 0) {
+        setUserInputs(detected);
+        pushToast("info", `Detected ${detected.length} candidate input field(s).`);
+      } else {
+        pushToast("info", "No additional differing form/query input candidates found.");
+      }
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    } finally {
+      setDetectingInputs(false);
+    }
+  };
+
+  const handleStartPipeline = async () => {
+    if (!job) return;
+    try {
+      await api.saveJobConfig(job.id, {
+        app_host: appHost.trim() || null,
+        transaction_names: txNamesRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        user_inputs: userInputs.filter((r) => r.field.trim()),
+        param_mode: paramMode,
+        exclude_extensions: excludeExtensions
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        exclude_hosts: excludeHosts
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        exclude_url_regex: excludeRegex
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        think_time_gap_ms: thinkGapMs,
+        min_value_length: minValLen,
+        alignment_min_confidence: alignThreshold,
+        mask_sensitive: maskSensitive,
+      });
+      const started = await api.runJob(job.id);
+      setJob(started);
+      setStep(4);
+    } catch (err) {
+      pushToast("error", (err as Error).message);
+    }
+  };
+
+  const copySnippet = (txt: string) => {
+    navigator.clipboard.writeText(txt);
+    pushToast("success", "Copied JMeter properties snippet.");
+  };
+
+  const renderReadinessCard = (title: string, rep: ReadinessReport | null) => {
+    if (!rep) return null;
+    const isFull = rep.mode === "FULL";
+    return (
+      <div
+        className={`rounded-xl border p-4 ${
+          isFull
+            ? "border-emerald-300 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-950/30"
+            : "border-red-300 bg-red-50/60 dark:border-red-800 dark:bg-red-950/30"
+        }`}
+      >
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2 font-semibold">
+            {isFull ? (
+              <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+            ) : (
+              <XCircle className="h-5 w-5 text-red-600" />
+            )}
+            <span>{title}</span>
+          </div>
+          <span className="text-xs font-mono px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900">
+            {rep.mode} ({rep.detected_format.toUpperCase()})
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs mt-3">
+          <div>Samples: <strong>{rep.sample_count}</strong></div>
+          <div>Bodies: <strong>{rep.has_response_data ? "Yes" : "Missing"}</strong></div>
+          <div>Req Headers: <strong>{rep.has_request_headers ? "Yes" : "Missing"}</strong></div>
+          <div>Resp Headers: <strong>{rep.has_response_headers ? "Yes" : "Missing"}</strong></div>
+        </div>
+        {!isFull && (
+          <div className="mt-3 space-y-2">
+            {rep.reasons.map((r, i) => (
+              <p key={i} className="text-xs text-red-800 dark:text-red-200">{r}</p>
+            ))}
+            <p className="text-xs text-slate-600 dark:text-slate-300">{rep.guidance}</p>
+            <div className="relative rounded-lg bg-slate-900 text-slate-100 p-3 text-xs font-mono overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => copySnippet(rep.recommended_properties)}
+                className="absolute top-2 right-2 inline-flex items-center gap-1 rounded bg-slate-700 hover:bg-slate-600 px-2 py-1 text-[11px]"
+              >
+                <Copy className="h-3 w-3" /> Copy
+              </button>
+              <pre>{rep.recommended_properties}</pre>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight">New Correlation Job</h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Upload two runs of the same business flow to extract dynamic values and generate JMX.
+        </p>
+      </div>
+
+      {/* Stepper */}
+      <ol className="grid grid-cols-5 gap-2">
+        {STEPS.map((label, idx) => (
+          <li
+            key={label}
+            className={`rounded-lg border px-3 py-2 text-xs font-medium text-center ${
+              idx === step
+                ? "border-brand-600 bg-brand-50 text-brand-700 dark:bg-brand-600/20 dark:text-brand-100"
+                : idx < step
+                ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
+                : "border-slate-200 dark:border-slate-800 text-slate-500"
+            }`}
+          >
+            {label}
+          </li>
+        ))}
+      </ol>
+
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-sm">
+        {step === 0 && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {[
+                { label: "Run 1 XML JTL", file: run1File, setter: setRun1File, id: "run1-input" },
+                { label: "Run 2 XML JTL", file: run2File, setter: setRun2File, id: "run2-input" },
+              ].map((slot) => (
+                <label
+                  key={slot.id}
+                  htmlFor={slot.id}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const dropped = e.dataTransfer.files?.[0];
+                    if (dropped) slot.setter(dropped);
+                  }}
+                  className="cursor-pointer rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-brand-500 p-6 flex flex-col items-center text-center transition"
+                >
+                  <UploadCloud className="h-8 w-8 text-brand-600 mb-2" />
+                  <span className="font-medium text-sm">{slot.label}</span>
+                  <span className="text-xs text-slate-500 mt-1">
+                    {slot.file
+                      ? `${slot.file.name} (${(slot.file.size / 1024).toFixed(1)} KB)`
+                      : "Drag & drop XML JTL here, or click to browse"}
+                  </span>
+                  <input
+                    id={slot.id}
+                    type="file"
+                    accept=".xml,.jtl"
+                    className="hidden"
+                    onChange={(e) => slot.setter(e.target.files?.[0] || null)}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1" htmlFor="inputs-csv-upload">
+                Optional Inputs CSV (field, run1_value, run2_value, where_used)
+              </label>
+              <input
+                id="inputs-csv-upload"
+                type="file"
+                accept=".csv"
+                onChange={(e) => setInputsFile(e.target.files?.[0] || null)}
+                className="text-sm text-slate-600 dark:text-slate-300"
+              />
+            </div>
+
+            {uploading && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs">
+                  <span>Uploading &amp; checking readiness...</span>
+                  <span>{uploadPct}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-brand-600 transition-all"
+                    style={{ width: `${uploadPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={uploading || !run1File || !run2File}
+                onClick={handleUpload}
+                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2.5 text-sm font-medium disabled:opacity-50"
+              >
+                {uploading ? "Uploading..." : "Upload & Check Readiness"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 1 && job && (
+          <div className="space-y-4">
+            {renderReadinessCard("Run 1 Readiness", job.readiness_run1)}
+            {renderReadinessCard("Run 2 Readiness", job.readiness_run2)}
+
+            <div className="flex justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => setStep(0)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm"
+              >
+                Re-upload Files
+              </button>
+              <button
+                type="button"
+                disabled={job.mode !== "FULL"}
+                onClick={() => {
+                  setStep(2);
+                  if (userInputs.length === 0) {
+                    void detectDifferingInputs();
+                  }
+                }}
+                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium disabled:opacity-40"
+              >
+                Continue to Inputs
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-semibold">User Input Parameters</h2>
+                <p className="text-xs text-slate-500">
+                  Values typed in Run 1 &amp; Run 2 become <code>{"${field}"}</code> fed by{" "}
+                  <code>users.csv</code>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={detectingInputs}
+                  onClick={detectDifferingInputs}
+                  className="rounded-lg border border-brand-300 dark:border-brand-700 text-brand-700 dark:text-brand-200 px-3 py-1.5 text-xs font-medium hover:bg-brand-50 dark:hover:bg-brand-900/30 disabled:opacity-50"
+                >
+                  {detectingInputs ? "Detecting..." : "Detect Inputs from JTLs"}
+                </button>
+                <label className="cursor-pointer rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800">
+                  Import CSV
+                  <input type="file" accept=".csv" className="hidden" onChange={handleCsvTextImport} />
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setUserInputs((prev) => [
+                      ...prev,
+                      { field: "", run1_value: "", run2_value: "", where_used: "" },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 dark:bg-slate-700 text-white px-3 py-1.5 text-xs font-medium"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Row
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Parameterization Output:
+              </span>
+              <select
+                value={paramMode}
+                onChange={(e) => setParamMode(e.target.value as "csv" | "udv")}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs"
+              >
+                <option value="csv">CSV Data Set Config (data/users.csv)</option>
+                <option value="udv">User Defined Variables (TestPlan)</option>
+              </select>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 dark:bg-slate-800 text-xs uppercase text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2 text-left">Field</th>
+                    <th className="px-3 py-2 text-left">Run 1 Value</th>
+                    <th className="px-3 py-2 text-left">Run 2 Value</th>
+                    <th className="px-3 py-2 text-left">Where Used</th>
+                    <th className="px-3 py-2"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {userInputs.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-4 text-center text-xs text-slate-500">
+                        No user input rows added yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    userInputs.map((row, idx) => (
+                      <tr key={idx}>
+                        <td className="p-2">
+                          <input
+                            value={row.field}
+                            onChange={(e) =>
+                              setUserInputs((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, field: e.target.value } : r))
+                              )
+                            }
+                            placeholder="username"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            value={row.run1_value}
+                            onChange={(e) =>
+                              setUserInputs((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, run1_value: e.target.value } : r
+                                )
+                              )
+                            }
+                            placeholder="alice"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            value={row.run2_value}
+                            onChange={(e) =>
+                              setUserInputs((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, run2_value: e.target.value } : r
+                                )
+                              )
+                            }
+                            placeholder="bob"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            value={row.where_used}
+                            onChange={(e) =>
+                              setUserInputs((prev) =>
+                                prev.map((r, i) =>
+                                  i === idx ? { ...r, where_used: e.target.value } : r
+                                )
+                              )
+                            }
+                            placeholder="POST /login"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                          />
+                        </td>
+                        <td className="p-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setUserInputs((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-red-500 hover:text-red-700"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Optional Transaction Names (comma-separated, in order)
+                </label>
+                <input
+                  value={txNamesRaw}
+                  onChange={(e) => setTxNamesRaw(e.target.value)}
+                  placeholder="Login, Order"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Optional App Host Override
+                </label>
+                <input
+                  value={appHost}
+                  onChange={(e) => setAppHost(e.target.value)}
+                  placeholder="https://app.example.local:8080"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => setStep(1)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm"
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                disabled={detectingInputs}
+                onClick={() => setStep(3)}
+                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium disabled:opacity-50"
+              >
+                {detectingInputs ? "Detecting Inputs..." : "Continue to Filters & Rules"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-semibold">Filters &amp; Correlation Rules</h2>
+              <button
+                type="button"
+                onClick={resetDefaults}
+                className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 hover:underline"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Reset to defaults
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Exclude Extensions (comma-separated)
+                </label>
+                <input
+                  value={excludeExtensions}
+                  onChange={(e) => setExcludeExtensions(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Exclude Hosts (glob, comma-separated)
+                </label>
+                <input
+                  value={excludeHosts}
+                  onChange={(e) => setExcludeHosts(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Think Time Transaction Gap (ms)
+                </label>
+                <input
+                  type="number"
+                  value={thinkGapMs}
+                  onChange={(e) => setThinkGapMs(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Minimum Unconfirmed Value Length
+                </label>
+                <input
+                  type="number"
+                  value={minValLen}
+                  onChange={(e) => setMinValLen(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  Alignment Confidence Threshold (0.50 - 1.00)
+                </label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.3"
+                  max="1"
+                  value={alignThreshold}
+                  onChange={(e) => setAlignThreshold(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium mb-1">
+                Exclude URL Regex (one per line)
+              </label>
+              <textarea
+                rows={2}
+                value={excludeRegex}
+                onChange={(e) => setExcludeRegex(e.target.value)}
+                placeholder=".*favicon\.ico.*"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm font-mono"
+              />
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={maskSensitive}
+                onChange={(e) => setMaskSensitive(e.target.checked)}
+              />
+              Mask sensitive tokens, passwords, and Authorization headers in UI/reports
+            </label>
+
+            <div className="flex justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => setStep(2)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm"
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={handleStartPipeline}
+                className="inline-flex items-center gap-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium"
+              >
+                <Play className="h-4 w-4" /> Run Correlation Pipeline
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 4 && job && (
+          <div className="space-y-6 py-4">
+            <div className="text-center">
+              <h2 className="text-lg font-semibold">
+                {job.status === "failed" ? "Pipeline Stopped" : "Processing Correlation Pipeline"}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Current stage: {job.stage}</p>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+              {PIPELINE_STAGES.map((st, idx) => {
+                const curIdx = PIPELINE_STAGES.indexOf(job.stage);
+                const done = job.status === "done" || job.status === "review" || curIdx > idx;
+                const active = job.stage === st && job.status === "running";
+                return (
+                  <div
+                    key={st}
+                    className={`rounded-lg border p-3 text-center text-xs font-medium ${
+                      done
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
+                        : active
+                        ? "border-brand-500 bg-brand-50 text-brand-700 animate-pulse dark:bg-brand-900/30 dark:text-brand-200"
+                        : "border-slate-200 dark:border-slate-800 text-slate-500"
+                    }`}
+                  >
+                    {st}
+                  </div>
+                );
+              })}
+            </div>
+
+            {job.status === "failed" && (
+              <div className="rounded-lg border border-red-300 bg-red-50 dark:border-red-800 dark:bg-red-950/40 p-4 text-sm text-red-900 dark:text-red-100 whitespace-pre-wrap">
+                {job.error_message}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
