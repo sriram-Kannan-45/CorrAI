@@ -224,6 +224,32 @@ def test_diff_handles_xml_body_and_ignores_volatile_cache_headers() -> None:
     assert "If-None-Match" not in fields
 
 
+def test_alignment_rejects_domain_mismatch_and_allows_extra_secondary_host() -> None:
+    from correlateiq.model import Request
+
+    # 1. Domain mismatch must trigger failure
+    a1 = [Request(index=0, run_id=1, method="GET", host="app-one.com", path="/login")]
+    a2 = [Request(index=0, run_id=2, method="GET", host="app-two.com", path="/login")]
+    mismatch = align_runs(a1, a2, AlignmentConfig(min_confidence=0.8))
+    assert mismatch.passed is False
+    assert "domain mismatch" in mismatch.message.lower()
+
+    # 2. Same primary domain, extra calls from secondary host in Run 1 only -> must pass
+    b1 = [
+        Request(index=0, run_id=1, method="GET", host="www.demoblaze.com", path="/index.html"),
+        Request(index=1, run_id=1, method="GET", host="www.demoblaze.com", path="/cart.html"),
+        Request(index=2, run_id=1, method="GET", host="cdn-extra.other.net", path="/widget"),
+        Request(index=3, run_id=1, method="GET", host="cdn-extra.other.net", path="/ping"),
+    ]
+    b2 = [
+        Request(index=0, run_id=2, method="GET", host="www.demoblaze.com", path="/index.html"),
+        Request(index=1, run_id=2, method="GET", host="www.demoblaze.com", path="/cart.html"),
+    ]
+    ok = align_runs(b1, b2, AlignmentConfig(min_confidence=0.8))
+    assert ok.passed is True
+    assert ok.overall_confidence == 1.0
+
+
 def test_diff_and_classification_handles_user_input_client_gen_and_short(tmp_path: Path) -> None:
     paths = generate_standard_fixtures(tmp_path)
     cfg_f = FilterConfig()

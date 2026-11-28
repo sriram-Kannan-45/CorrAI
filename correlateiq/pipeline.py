@@ -119,7 +119,12 @@ def run_pipeline(
     )
 
     _stage("Correlating")
-    diffs, sources = find_sources(raw_diffs, alignment.pairs, cfg.diff)
+    diffs, sources = find_sources(
+        raw_diffs,
+        alignment.pairs,
+        cfg.diff,
+        allowed_encodings=cfg.correlation.check_encodings,
+    )
     correlations, correlated_r1 = build_and_validate_correlations(
         sources, diffs, alignment.pairs, kept1, cfg.diff
     )

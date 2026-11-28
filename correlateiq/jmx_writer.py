@@ -171,6 +171,21 @@ def build_cookie_manager(clear_each_iteration: bool = True) -> etree._Element:
     return cm
 
 
+def build_cache_manager(clear_each_iteration: bool = True) -> etree._Element:
+    """Template: `<CacheManager>`."""
+    cm = etree.Element(
+        "CacheManager",
+        guiclass="CacheManagerGui",
+        testclass="CacheManager",
+        testname="HTTP Cache Manager",
+        enabled="true",
+    )
+    _bool_prop(cm, "clearEachIteration", clear_each_iteration)
+    _bool_prop(cm, "useExpires", True)
+    _bool_prop(cm, "CacheManager.controlledByThreadGroup", False)
+    return cm
+
+
 def build_csv_data_set(
     parameters: list[Parameter],
     config: CorrelateConfig,
@@ -533,6 +548,10 @@ def generate_jmx(
     _append_with_tree(
         plan_tree,
         build_cookie_manager(clear_each_iteration=cfg.jmx.clear_cookies_each_iteration),
+    )
+    _append_with_tree(
+        plan_tree,
+        build_cache_manager(clear_each_iteration=cfg.jmx.clear_cache_each_iteration),
     )
     if parameters and use_csv:
         _append_with_tree(plan_tree, build_csv_data_set(parameters, cfg, active_namer))

@@ -44,6 +44,7 @@ class FilterConfig(BaseModel):
             "*nr-data.net",
             "*sentry.io",
             "*clarity.ms",
+            "*prod.do.dsp.mp.microsoft.com",
         ]
     )
     exclude_extensions: list[str] = Field(
@@ -69,7 +70,9 @@ class FilterConfig(BaseModel):
             "webm",
         ]
     )
-    exclude_url_regex: list[str] = Field(default_factory=list)
+    exclude_url_regex: list[str] = Field(
+        default_factory=lambda: ["gs_ri=chrome-ext-ansg"]
+    )
     exclude_content_types: list[str] = Field(
         default_factory=lambda: [
             "image/*",
@@ -119,6 +122,7 @@ class CorrelationSettings(BaseModel):
 
     mask_sensitive: bool = True
     mask_prefix_chars: int = Field(default=3, ge=0)
+    check_encodings: list[str] = Field(default_factory=lambda: ["raw", "url", "html"])
 
 
 class GroupingConfig(BaseModel):
@@ -158,6 +162,7 @@ class JmxConfig(BaseModel):
     round_think_time_ms: int = Field(default=100, ge=1)
     follow_redirects: bool = True
     clear_cookies_each_iteration: bool = True
+    clear_cache_each_iteration: bool = True
     default_threads: int = Field(default=1, ge=1)
     default_loops: int = Field(default=1, ge=1)
 

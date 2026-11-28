@@ -24,6 +24,7 @@ filters:
     - "*nr-data.net"
     - "*sentry.io"
     - "*clarity.ms"
+    - "*prod.do.dsp.mp.microsoft.com"
   exclude_extensions:
     - css
     - js
@@ -44,7 +45,8 @@ filters:
     - avif
     - mp4
     - webm
-  exclude_url_regex: []
+  exclude_url_regex:
+    - "gs_ri=chrome-ext-ansg"
   exclude_content_types:
     - "image/*"
     - "font/*"
@@ -82,6 +84,10 @@ diff:
 correlation:
   mask_sensitive: true
   mask_prefix_chars: 3
+  check_encodings:
+    - "raw"
+    - "url"
+    - "html"
 
 grouping:
   new_tx_on_html: true
@@ -109,6 +115,7 @@ jmx:
   round_think_time_ms: 100
   follow_redirects: true
   clear_cookies_each_iteration: true
+  clear_cache_each_iteration: true
   default_threads: 1
   default_loops: 1
 

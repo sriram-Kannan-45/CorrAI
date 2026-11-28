@@ -82,6 +82,22 @@ def align_runs(
             message="Both runs contain 0 kept requests after filtering.",
         )
 
+    hosts1 = {r.host.lower() for r in run1 if r.host}
+    hosts2 = {r.host.lower() for r in run2 if r.host}
+    shared_hosts = hosts1 & hosts2
+    if hosts1 and hosts2 and not shared_hosts:
+        return AlignmentResult(
+            pairs=[],
+            overall_confidence=0.0,
+            passed=False,
+            unmatched_run1=[r.index for r in run1],
+            unmatched_run2=[r.index for r in run2],
+            message=(
+                f"Target domain mismatch: Run 1 recorded {sorted(hosts1)} while "
+                f"Run 2 recorded {sorted(hosts2)}. Please upload two recordings of the same domain."
+            ),
+        )
+
     sigs1 = [_request_signature(r) for r in run1]
     sigs2 = [_request_signature(r) for r in run2]
     matcher = SequenceMatcher(None, sigs1, sigs2, autojunk=False)
@@ -218,13 +234,18 @@ def align_runs(
                 )
             )
 
-    overall = round(sum(p.confidence for p in pairs) / len(pairs), 4) if pairs else 0.0
+    matched_pairs = [p for p in pairs if p.run1_index is not None and p.run2_index is not None]
+    eff_len1 = sum(
+        1 for r in run1 if not shared_hosts or not r.host or r.host.lower() in shared_hosts
+    )
+    eff_len2 = sum(
+        1 for r in run2 if not shared_hosts or not r.host or r.host.lower() in shared_hosts
+    )
+    denom = max(min(eff_len1, eff_len2), len(matched_pairs), 1)
+    overall = min(1.0, round(sum(p.confidence for p in matched_pairs) / denom, 4)) if pairs else 0.0
     passed = overall >= cfg.min_confidence
     if passed:
-        matched_count = sum(
-            1 for p in pairs if p.run1_index is not None and p.run2_index is not None
-        )
-        msg = f"Aligned {matched_count} pairs with confidence {overall:.2f}."
+        msg = f"Aligned {len(matched_pairs)} pairs with confidence {overall:.2f}."
     else:
         msg = (
             f"Overall alignment confidence {overall:.2f} is below threshold "

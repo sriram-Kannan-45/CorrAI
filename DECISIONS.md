@@ -60,3 +60,13 @@ This document records design choices made during the implementation of Correlate
 
 13. **Structured Output Layout (`enhanced script/` and `log/`)**
     - `write_pipeline_outputs` and `bundle.zip` organize outputs into `enhanced script/final.jmx`, `enhanced script/data/users.csv` (in `csv` mode), `log/run1.xml`, `log/run2.xml`, `report.html`, and `report.csv`.
+
+## Domain Alignment, Cache Manager, and Encoding Defaults
+
+14. **Domain-aware alignment & secondary resource tolerance (`correlateiq/align.py`)**
+    - If Run 1 and Run 2 share zero target hosts (`hosts1 & hosts2 == empty`), alignment fails immediately with a domain-mismatch error.
+    - When both runs share the primary domain, unmatched extra calls from secondary/non-shared hosts in one recording do not trigger an alignment threshold failure, and coverage is evaluated against `min(eff_len1, eff_len2)`.
+
+15. **HTTP Cache Manager & Default Encodings (`correlateiq/jmx_writer.py`, `config.default.yaml`)**
+    - `generate_jmx` includes `<CacheManager>` (`clearEachIteration=true`) alongside `<CookieManager>` in every TestPlan.
+    - Default `correlation.check_encodings` is `["raw", "url", "html"]` (Base64 disabled by default).

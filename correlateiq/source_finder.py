@@ -320,7 +320,7 @@ def find_sources(
     - Enforces `min_value_length` when a short value is NOT confirmed by both runs.
     """
     cfg = diff_config or DiffConfig()
-    encodings = allowed_encodings or ["raw", "url", "html", "base64"]
+    encodings = allowed_encodings or ["raw", "url", "html"]
 
     pair_by_index = {p.pair_index: p for p in aligned_pairs}
     ordered_pairs = [

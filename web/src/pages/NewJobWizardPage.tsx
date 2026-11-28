@@ -125,6 +125,16 @@ export function NewJobWizardPage({
       setJob(createdJob);
       const initialInputs = (createdJob.config?.user_inputs as UserInputRow[]) || [];
       setUserInputs(initialInputs);
+      if (createdJob.mode === "FULL" && initialInputs.length === 0) {
+        api
+          .suggestInputs(createdJob.id)
+          .then((detected) => {
+            if (detected.length > 0) {
+              setUserInputs(detected);
+            }
+          })
+          .catch(() => {});
+      }
       queryClient.invalidateQueries({ queryKey: ["jobs"] });
       setStep(1);
     } catch (err) {

@@ -68,6 +68,12 @@ def test_jmx_element_templates_valid_xml() -> None:
     cm = build_cookie_manager(True)
     assert cm.findtext("boolProp[@name='CookieManager.clearEachIteration']") == "true"
 
+    from correlateiq.jmx_writer import build_cache_manager
+
+    cache = build_cache_manager(True)
+    assert cache.tag == "CacheManager"
+    assert cache.findtext("boolProp[@name='clearEachIteration']") == "true"
+
     csv_el = build_csv_data_set(
         [Parameter(id="p1", field="DP_username", run1_value="a", run2_value="b")], cfg, namer
     )
@@ -166,6 +172,8 @@ def test_full_pipeline_acceptance_and_no_dynamic_literals(tmp_path: Path) -> Non
     assert len(root.xpath(".//RegexExtractor")) == 1
     assert len(root.xpath(".//JSONPostProcessor")) == 1
     assert len(root.xpath(".//CSVDataSet")) == 1
+    assert len(root.xpath(".//CacheManager")) == 1
+    assert len(root.xpath(".//CookieManager")) == 1
     assert len(root.xpath(".//ResultCollector")) == 1
     assert root.find(".//ThreadGroup").get("testname") == "STR01"
 
