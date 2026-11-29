@@ -50,6 +50,7 @@ export function NewJobWizardPage({
   const [step, setStep] = useState(0);
   const [run1File, setRun1File] = useState<File | null>(null);
   const [run2File, setRun2File] = useState<File | null>(null);
+  const [recordedJmxFile, setRecordedJmxFile] = useState<File | null>(null);
   const [inputsFile, setInputsFile] = useState<File | null>(null);
   const [uploadPct, setUploadPct] = useState(0);
   const [uploading, setUploading] = useState(false);
@@ -121,7 +122,14 @@ export function NewJobWizardPage({
     setUploading(true);
     setUploadPct(0);
     try {
-      const createdJob = await api.uploadJob(targetPid, run1File, run2File, inputsFile, setUploadPct);
+      const createdJob = await api.uploadJob(
+        targetPid,
+        run1File,
+        run2File,
+        inputsFile,
+        setUploadPct,
+        recordedJmxFile
+      );
       setJob(createdJob);
       const initialInputs = (createdJob.config?.user_inputs as UserInputRow[]) || [];
       setUserInputs(initialInputs);
@@ -355,17 +363,45 @@ export function NewJobWizardPage({
               ))}
             </div>
 
-            <div>
-              <label className="block text-sm font-medium mb-1" htmlFor="inputs-csv-upload">
-                Optional Inputs CSV (field, run1_value, run2_value, where_used)
-              </label>
-              <input
-                id="inputs-csv-upload"
-                type="file"
-                accept=".csv"
-                onChange={(e) => setInputsFile(e.target.files?.[0] || null)}
-                className="text-sm text-slate-600 dark:text-slate-300"
-              />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-medium mb-1" htmlFor="recorded-jmx-upload">
+                  Optional Non-Correlated JMX (for Transaction Controllers)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="recorded-jmx-upload"
+                    type="file"
+                    accept=".jmx,.xml"
+                    onChange={(e) => setRecordedJmxFile(e.target.files?.[0] || null)}
+                    className="text-sm text-slate-600 dark:text-slate-300"
+                  />
+                  {recordedJmxFile && (
+                    <button
+                      type="button"
+                      onClick={() => setRecordedJmxFile(null)}
+                      className="text-xs text-red-600 hover:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  If provided, APIs are automatically mapped into the Transaction Controllers from your recorded JMX.
+                </p>
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1" htmlFor="inputs-csv-upload">
+                  Optional Inputs CSV (field, run1_value, run2_value, where_used)
+                </label>
+                <input
+                  id="inputs-csv-upload"
+                  type="file"
+                  accept=".csv"
+                  onChange={(e) => setInputsFile(e.target.files?.[0] || null)}
+                  className="text-sm text-slate-600 dark:text-slate-300"
+                />
+              </div>
             </div>
 
             {uploading && (
@@ -400,6 +436,14 @@ export function NewJobWizardPage({
           <div className="space-y-4">
             {renderReadinessCard("Run 1 Readiness", job.readiness_run1)}
             {renderReadinessCard("Run 2 Readiness", job.readiness_run2)}
+            {job.has_recorded_jmx && (
+              <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>
+                  Non-correlated JMX attached — Transaction Controllers will be mapped automatically from your recorded script.
+                </span>
+              </div>
+            )}
 
             <div className="flex justify-between pt-2">
               <button

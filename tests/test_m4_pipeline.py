@@ -284,3 +284,106 @@ def test_udv_parameterization_mode_populates_test_plan_variables(tmp_path: Path)
     assert values["DP_username"] == "alice"
     assert values["str_01_thread"] == "1"
     assert "${DP_username}" in result.jmx_xml
+
+
+def _sample_recorded_jmx() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan testname="Recorded Plan" enabled="true"/>
+    <hashTree>
+      <ThreadGroup testname="Thread Group" enabled="true"/>
+      <hashTree>
+        <RecordingController testname="Recording Controller" enabled="true"/>
+        <hashTree>
+          <TransactionController testname="T01_OpenLogin" enabled="true"/>
+          <hashTree>
+            <HTTPSamplerProxy testname="get_login" enabled="true">
+              <stringProp name="HTTPSampler.method">GET</stringProp>
+              <stringProp name="HTTPSampler.path">/login</stringProp>
+            </HTTPSamplerProxy>
+            <hashTree/>
+            <HTTPSamplerProxy testname="site_css" enabled="true">
+              <stringProp name="HTTPSampler.method">GET</stringProp>
+              <stringProp name="HTTPSampler.path">/static/site.css</stringProp>
+            </HTTPSamplerProxy>
+            <hashTree/>
+          </hashTree>
+          <TransactionController testname="T02_SubmitCredentials" enabled="true"/>
+          <hashTree>
+            <HTTPSamplerProxy testname="post_login" enabled="true">
+              <stringProp name="HTTPSampler.method">POST</stringProp>
+              <stringProp name="HTTPSampler.path">/login?ref=nav</stringProp>
+            </HTTPSamplerProxy>
+            <hashTree/>
+          </hashTree>
+          <TransactionController testname="T03_PlaceAndViewOrder" enabled="true"/>
+          <hashTree>
+            <HTTPSamplerProxy testname="create_order" enabled="true">
+              <stringProp name="HTTPSampler.method">POST</stringProp>
+              <stringProp name="HTTPSampler.path">https://shop.local/api/order</stringProp>
+            </HTTPSamplerProxy>
+            <hashTree/>
+            <HTTPSamplerProxy testname="view_order" enabled="true">
+              <stringProp name="HTTPSampler.method">GET</stringProp>
+              <stringProp name="HTTPSampler.path">/api/order/999</stringProp>
+            </HTTPSamplerProxy>
+            <hashTree/>
+            <HTTPSamplerProxy testname="disabled_step" enabled="false">
+              <stringProp name="HTTPSampler.method">GET</stringProp>
+              <stringProp name="HTTPSampler.path">/disabled</stringProp>
+            </HTTPSamplerProxy>
+            <hashTree/>
+          </hashTree>
+        </hashTree>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>
+"""
+
+
+def test_recorded_jmx_maps_apis_to_transaction_controllers(tmp_path: Path) -> None:
+    paths = generate_standard_fixtures(tmp_path)
+    rec_jmx = tmp_path / "recorded.jmx"
+    rec_jmx.write_text(_sample_recorded_jmx(), encoding="utf-8")
+
+    result = run_pipeline(
+        paths["run1"],
+        paths["run2"],
+        inputs_path=paths["inputs"],
+        recorded_jmx_path=rec_jmx,
+    )
+    assert [(tx.name, tx.request_indices) for tx in result.transactions] == [
+        ("T01_OpenLogin", [0]),
+        ("T02_SubmitCredentials", [1]),
+        ("T03_PlaceAndViewOrder", [2, 3]),
+    ]
+    assert result.metadata["recorded_jmx_matched"] == 4
+    root = etree.fromstring(result.jmx_xml.encode("utf-8"))
+    tc_names = [el.get("testname") for el in root.xpath(".//TransactionController")]
+    assert tc_names == ["T01_OpenLogin", "T02_SubmitCredentials", "T03_PlaceAndViewOrder"]
+    assert "${DC_csrfToken}" in result.jmx_xml
+    assert "${DC_orderId}" in result.jmx_xml
+    assert "${DP_username}" in result.jmx_xml
+
+    # CLI `--jmx` also writes `recorded script/recorded.jmx`
+    out_dir = tmp_path / "cli_out"
+    res = CliRunner().invoke(
+        app,
+        [
+            "run",
+            "--run1",
+            str(paths["run1"]),
+            "--run2",
+            str(paths["run2"]),
+            "--inputs",
+            str(paths["inputs"]),
+            "--jmx",
+            str(rec_jmx),
+            "--out",
+            str(out_dir),
+        ],
+    )
+    assert res.exit_code == 0
+    assert (out_dir / "recorded script" / "recorded.jmx").exists()

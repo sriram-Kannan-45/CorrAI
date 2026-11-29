@@ -43,6 +43,15 @@ export function JobResultPage() {
   const [txRename, setTxRename] = useState<Record<string, string>>({});
   const [paramRows, setParamRows] = useState<UserInputRow[]>([]);
   const [paramMode, setParamMode] = useState<"csv" | "udv">("csv");
+  const [showAddCorr, setShowAddCorr] = useState(false);
+  const [newCorrVar, setNewCorrVar] = useState("");
+  const [newCorrSrcIdx, setNewCorrSrcIdx] = useState<number>(0);
+  const [newCorrType, setNewCorrType] = useState("RegexExtractor");
+  const [newCorrExpr, setNewCorrExpr] = useState("");
+  const [newCorrScope, setNewCorrScope] = useState("body");
+  const [newCorrSample1, setNewCorrSample1] = useState("");
+  const [newCorrSample2, setNewCorrSample2] = useState("");
+  const [newTxName, setNewTxName] = useState("");
 
   const { data: job, isLoading } = useQuery({
     queryKey: ["job", jobId],
@@ -55,6 +64,10 @@ export function JobResultPage() {
     setParamMode(job.param_mode === "udv" ? "udv" : "csv");
     const cfgInputs = (job.config?.user_inputs as UserInputRow[] | undefined) || [];
     setParamRows(cfgInputs);
+    const firstReq = job.alignment?.pairs?.find((p) => p.run1_request !== null)?.run1_request;
+    if (firstReq) {
+      setNewCorrSrcIdx(firstReq.index);
+    }
   }, [job]);
 
   const { data: correlations = [] } = useQuery({
@@ -127,8 +140,61 @@ export function JobResultPage() {
     mutationFn: () => api.deleteJob(jobId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
       pushToast("success", "Job deleted.");
       navigate("/jobs");
+    },
+    onError: (e: Error) => pushToast("error", e.message),
+  });
+
+  const createCorrMutation = useMutation({
+    mutationFn: () =>
+      api.createCorrelation(jobId, {
+        var_name: newCorrVar.trim(),
+        source_request_index: newCorrSrcIdx,
+        extractor_type: newCorrType,
+        expression: newCorrExpr,
+        scope_target: newCorrScope,
+        sample_run1: newCorrSample1.trim(),
+        sample_run2: newCorrSample2.trim(),
+      }),
+    onSuccess: (created) => {
+      refresh();
+      setShowAddCorr(false);
+      setNewCorrVar("");
+      setNewCorrExpr("");
+      setNewCorrSample1("");
+      setNewCorrSample2("");
+      pushToast("success", `Created correlation \${${created.var_name}} and rebuilt JMX.`);
+    },
+    onError: (e: Error) => pushToast("error", e.message),
+  });
+
+  const deleteCorrMutation = useMutation({
+    mutationFn: (cid: string) => api.deleteCorrelation(jobId, cid),
+    onSuccess: () => {
+      setSelectedCorr(null);
+      refresh();
+      pushToast("success", "Correlation deleted and JMX regenerated.");
+    },
+    onError: (e: Error) => pushToast("error", e.message),
+  });
+
+  const createTxMutation = useMutation({
+    mutationFn: (name: string) => api.createTransaction(jobId, name),
+    onSuccess: () => {
+      refresh();
+      setNewTxName("");
+      pushToast("success", "Transaction created.");
+    },
+    onError: (e: Error) => pushToast("error", e.message),
+  });
+
+  const deleteTxMutation = useMutation({
+    mutationFn: (txId: string) => api.deleteTransaction(jobId, txId),
+    onSuccess: () => {
+      refresh();
+      pushToast("success", "Transaction deleted and JMX regenerated.");
     },
     onError: (e: Error) => pushToast("error", e.message),
   });
@@ -345,6 +411,125 @@ export function JobResultPage() {
 
       {tab === "correlations" && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-slate-500">
+              Create, edit, approve, reject, or delete dynamic correlations (<code>DC_*</code>).
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddCorr((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Plus className="h-3.5 w-3.5 text-brand-600" /> Add Correlation
+            </button>
+          </div>
+
+          {showAddCorr && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newCorrVar.trim() || !newCorrExpr.trim()) return;
+                createCorrMutation.mutate();
+              }}
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 grid grid-cols-1 md:grid-cols-3 gap-3"
+            >
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">
+                  Variable Name (DC_*)
+                </label>
+                <input
+                  required
+                  value={newCorrVar}
+                  onChange={(e) => setNewCorrVar(e.target.value)}
+                  placeholder="DC_authToken"
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">
+                  Source Request
+                </label>
+                <select
+                  value={newCorrSrcIdx}
+                  onChange={(e) => setNewCorrSrcIdx(Number(e.target.value))}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-mono"
+                >
+                  {(job.alignment?.pairs || [])
+                    .filter((p) => p.run1_request !== null)
+                    .map((p) => (
+                      <option key={p.pair_index} value={p.run1_request!.index}>
+                        [{p.run1_request!.index}] {p.run1_request!.method} {p.run1_request!.path}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 mb-1">
+                    Extractor Type
+                  </label>
+                  <select
+                    value={newCorrType}
+                    onChange={(e) => setNewCorrType(e.target.value)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs"
+                  >
+                    <option value="RegexExtractor">Regex</option>
+                    <option value="JSONPostProcessor">JSONPath</option>
+                    <option value="HtmlExtractor">CSS / HTML</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 mb-1">Scope</label>
+                  <select
+                    value={newCorrScope}
+                    onChange={(e) => setNewCorrScope(e.target.value)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs"
+                  >
+                    <option value="body">Response Body</option>
+                    <option value="headers">Response Headers</option>
+                  </select>
+                </div>
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-medium text-slate-500 mb-1">Expression</label>
+                <input
+                  required
+                  value={newCorrExpr}
+                  onChange={(e) => setNewCorrExpr(e.target.value)}
+                  placeholder='$.token or "token":"(.+?)"'
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">
+                  Run 1 Sample (optional, auto-replaces)
+                </label>
+                <input
+                  value={newCorrSample1}
+                  onChange={(e) => setNewCorrSample1(e.target.value)}
+                  placeholder="abc123"
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono"
+                />
+              </div>
+              <div className="md:col-span-3 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddCorr(false)}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={createCorrMutation.isPending}
+                  className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
+                >
+                  {createCorrMutation.isPending ? "Creating..." : "Create & Rebuild JMX"}
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-slate-50 dark:bg-slate-800 text-xs uppercase text-slate-500">
@@ -456,6 +641,15 @@ export function JobResultPage() {
                             className="p-1 text-slate-600 hover:bg-slate-100 rounded"
                           >
                             <Edit3 className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete correlation"
+                            aria-label={`Delete correlation ${c.var_name}`}
+                            onClick={() => deleteCorrMutation.mutate(c.id)}
+                            className="p-1 text-red-600 hover:bg-red-50 rounded"
+                          >
+                            <Trash2 className="h-4 w-4" />
                           </button>
                         </>
                       )}
@@ -726,6 +920,40 @@ export function JobResultPage() {
 
       {tab === "transactions" && (
         <div className="space-y-4">
+          {job.has_recorded_jmx && (
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-900 dark:text-emerald-200">
+              Mapped Transaction Controllers from your uploaded non-correlated JMX
+              {typeof job.recorded_jmx_matched === "number" &&
+              typeof job.recorded_jmx_samplers_total === "number"
+                ? ` (${job.recorded_jmx_matched} kept requests matched across ${job.recorded_jmx_samplers_total} recorded samplers)`
+                : ""}
+              .
+            </div>
+          )}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newTxName.trim()) return;
+              createTxMutation.mutate(newTxName.trim());
+            }}
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex flex-wrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={newTxName}
+              onChange={(e) => setNewTxName(e.target.value)}
+              placeholder="New transaction name (e.g. T03_Checkout)"
+              className="flex-1 min-w-[200px] rounded border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={createTxMutation.isPending}
+              className="inline-flex items-center gap-1 rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" /> New Transaction
+            </button>
+          </form>
+
           {job.transactions.map((tx) => (
             <div
               key={tx.id}
@@ -753,9 +981,21 @@ export function JobResultPage() {
                     Rename
                   </button>
                 </div>
-                <span className="text-xs text-slate-500">
-                  {tx.request_indices.length} samplers
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-slate-500">
+                    {tx.request_indices.length} samplers
+                  </span>
+                  {(job.transactions.length > 1 || tx.request_indices.length === 0) && (
+                    <button
+                      type="button"
+                      aria-label={`Delete transaction ${tx.name}`}
+                      onClick={() => deleteTxMutation.mutate(tx.id)}
+                      className="text-red-500 hover:text-red-700 p-1 rounded hover:bg-red-50 dark:hover:bg-red-950/30"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               <ul className="divide-y divide-slate-200 dark:divide-slate-800">

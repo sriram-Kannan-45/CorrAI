@@ -86,11 +86,13 @@ def persist_pipeline_outputs(
     if param_mode not in {"csv", "udv"}:
         param_mode = "csv"
 
+    rec_jmx = job_dir / "recorded.jmx"
     written = write_pipeline_outputs(
         result,
         out_dir,
         run1_path=job_dir / "run1.xml",
         run2_path=job_dir / "run2.xml",
+        recorded_jmx_path=rec_jmx if rec_jmx.is_file() else None,
         param_mode=param_mode,
     )
     bundle_path = build_bundle_zip(job_dir, written, param_mode=param_mode)
@@ -247,12 +249,14 @@ class JobWorker:
                 )
                 if not ui_inputs and inputs_path.exists():
                     ui_inputs = parse_inputs_csv(inputs_path)
+                recorded_jmx_path = job_dir / "recorded.jmx"
 
                 result = run_pipeline(
                     run1_path,
                     run2_path,
                     config=cfg,
                     user_inputs=ui_inputs,
+                    recorded_jmx_path=recorded_jmx_path if recorded_jmx_path.is_file() else None,
                     stage_callback=_update_stage,
                     restored_run1_indices=restored,
                 )

@@ -42,7 +42,13 @@ export function Layout({ selectedProjectId, onSelectProject, children }: LayoutP
   });
 
   useEffect(() => {
-    if (!selectedProjectId && projects.length > 0) {
+    if (projects.length === 0) {
+      if (selectedProjectId) {
+        onSelectProject("");
+      }
+      return;
+    }
+    if (!selectedProjectId || !projects.some((p) => p.id === selectedProjectId)) {
       onSelectProject(projects[0].id);
     }
   }, [projects, selectedProjectId, onSelectProject]);

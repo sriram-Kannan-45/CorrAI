@@ -19,6 +19,10 @@ class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class ProjectUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
 class ProjectResponse(BaseModel):
     id: str
     name: str
@@ -111,9 +115,25 @@ class CorrelationPatch(BaseModel):
     match_number: int | None = None
 
 
+class CorrelationCreate(BaseModel):
+    var_name: str = Field(min_length=1, max_length=120)
+    source_request_index: int
+    extractor_type: str = "RegexExtractor"  # JSONPostProcessor | RegexExtractor | HtmlExtractor
+    expression: str = Field(min_length=1)
+    match_number: int = 1
+    scope_target: str = "body"  # body | headers
+    sample_run1: str = ""
+    sample_run2: str = ""
+    used_in_requests: list[int] = Field(default_factory=list)
+
+
 class TransactionMoveRequest(BaseModel):
     request_index: int
     target_tx_id: str
+
+
+class TransactionCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
 
 
 class TransactionRenameRequest(BaseModel):
@@ -144,6 +164,9 @@ class JobResponse(BaseModel):
     transactions: list[Transaction] = Field(default_factory=list)
     users_csv_preview: str = ""
     artifacts: list[str] = Field(default_factory=list)
+    has_recorded_jmx: bool = False
+    recorded_jmx_matched: int | None = None
+    recorded_jmx_samplers_total: int | None = None
 
 
 class JobListItem(BaseModel):

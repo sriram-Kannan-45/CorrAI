@@ -53,6 +53,8 @@ describe("CorrelateIQ UI smoke tests", () => {
     renderApp("/");
     expect(await screen.findByText("Projects Dashboard")).toBeInTheDocument();
     expect(await screen.findByText("Checkout Flow")).toBeInTheDocument();
+    expect(screen.getByLabelText("Rename project Checkout Flow")).toBeInTheDocument();
+    expect(screen.getByLabelText("Delete project Checkout Flow")).toBeInTheDocument();
     expect(screen.getByText("100% Offline & Deterministic")).toBeInTheDocument();
   });
 
@@ -62,6 +64,9 @@ describe("CorrelateIQ UI smoke tests", () => {
     expect(screen.getByText("1. Upload")).toBeInTheDocument();
     expect(screen.getByText("Run 1 XML JTL")).toBeInTheDocument();
     expect(screen.getByText("Run 2 XML JTL")).toBeInTheDocument();
+    expect(
+      screen.getByText("Optional Non-Correlated JMX (for Transaction Controllers)")
+    ).toBeInTheDocument();
   });
 
   it("renders settings YAML editor and danger zone", async () => {

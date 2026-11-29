@@ -14,8 +14,9 @@ from correlateiq.extractors import (
     build_and_validate_correlations,
 )
 from correlateiq.filters import filter_requests
-from correlateiq.grouping import group_transactions
+from correlateiq.grouping import group_transactions, group_transactions_from_jmx
 from correlateiq.ingest import check_readiness, parse_jtl
+from correlateiq.jmx_reader import parse_recorded_jmx
 from correlateiq.jmx_writer import generate_jmx
 from correlateiq.model import (
     DiffClassification,
@@ -42,6 +43,7 @@ def run_pipeline(
     config: CorrelateConfig | None = None,
     inputs_path: str | Path | None = None,
     user_inputs: list[UserInputRow] | None = None,
+    recorded_jmx_path: str | Path | None = None,
     namer: Namer | None = None,
     stage_callback: Callable[[str], None] | None = None,
     restored_run1_indices: set[int] | None = None,
@@ -133,13 +135,39 @@ def run_pipeline(
         correlated_r1, diffs, parsed_inputs
     )
 
-    transactions = group_transactions(
-        parameterized_r1,
-        correlations=correlations,
-        config=cfg.grouping,
-        namer=active_namer,
-        tx_name_overrides=cfg.transaction_names,
-    )
+    recorded_jmx_meta: dict[str, object] = {}
+    if recorded_jmx_path is not None:
+        recorded_samplers = parse_recorded_jmx(recorded_jmx_path)
+        mapped_txs, matched_count = group_transactions_from_jmx(
+            parameterized_r1,
+            recorded_samplers,
+            config=cfg.grouping,
+            namer=active_namer,
+        )
+        recorded_jmx_meta = {
+            "recorded_jmx_source": str(recorded_jmx_path),
+            "recorded_jmx_matched": matched_count,
+            "recorded_jmx_samplers_total": len(recorded_samplers),
+        }
+        if mapped_txs:
+            transactions = mapped_txs
+        else:
+            recorded_jmx_meta["recorded_jmx_fallback"] = True
+            transactions = group_transactions(
+                parameterized_r1,
+                correlations=correlations,
+                config=cfg.grouping,
+                namer=active_namer,
+                tx_name_overrides=cfg.transaction_names,
+            )
+    else:
+        transactions = group_transactions(
+            parameterized_r1,
+            correlations=correlations,
+            config=cfg.grouping,
+            namer=active_namer,
+            tx_name_overrides=cfg.transaction_names,
+        )
 
     _stage("Building JMX")
     jmx_xml = generate_jmx(
@@ -191,6 +219,7 @@ def run_pipeline(
             "user_inputs": [u.model_dump() for u in parsed_inputs],
             "run1_source": str(run1_path),
             "run2_source": str(run2_path),
+            **recorded_jmx_meta,
         },
     )
 
@@ -207,7 +236,7 @@ def regenerate_artifacts(
     correlated_r1 = apply_approved_correlations(result.correlations, result.run1_kept)
     raw_inputs = [UserInputRow.model_validate(u) for u in result.metadata.get("user_inputs", [])]
 
-    # Sync promoted user_inputs against unknown diffs/correlations so they don't stay unresolved
+    # Sync promoted/removed user_inputs against diffs so deletions revert cleanly
     input_pairs = {(u.run1_value, u.run2_value): u for u in raw_inputs}
     updated_diffs = []
     for d in result.diffs:
@@ -220,6 +249,15 @@ def regenerate_artifacts(
                         "classification": DiffClassification.USER_INPUT,
                         "ignored": False,
                         "reason": f"User input parameter '{matched_u.field}'.",
+                    }
+                )
+            )
+        elif matched_u is None and d.classification == DiffClassification.USER_INPUT:
+            updated_diffs.append(
+                d.model_copy(
+                    update={
+                        "classification": DiffClassification.UNKNOWN,
+                        "reason": "Parameter removed; value differs between runs.",
                     }
                 )
             )
@@ -294,6 +332,7 @@ def write_pipeline_outputs(
     *,
     run1_path: str | Path | None = None,
     run2_path: str | Path | None = None,
+    recorded_jmx_path: str | Path | None = None,
     param_mode: str = "csv",
 ) -> dict[str, Path]:
     """Write structured project outputs into `out_dir`:
@@ -346,5 +385,16 @@ def write_pipeline_outputs(
         if src2.resolve() != dst2.resolve():
             shutil.copy2(src2, dst2)
         outputs["log/run2.xml"] = dst2
+
+    src_jmx_raw = str(recorded_jmx_path or result.metadata.get("recorded_jmx_source", ""))
+    if src_jmx_raw:
+        src_jmx = Path(src_jmx_raw)
+        if src_jmx.is_file():
+            rec_dir = target / "recorded script"
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            dst_jmx = rec_dir / "recorded.jmx"
+            if src_jmx.resolve() != dst_jmx.resolve():
+                shutil.copy2(src_jmx, dst_jmx)
+            outputs["recorded script/recorded.jmx"] = dst_jmx
 
     return outputs

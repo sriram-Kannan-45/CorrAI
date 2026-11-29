@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 import yaml
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -28,6 +29,7 @@ from api.db import (
     init_db,
 )
 from api.schemas import (
+    CorrelationCreate,
     CorrelationOut,
     CorrelationPatch,
     DefaultSettingsPayload,
@@ -40,7 +42,9 @@ from api.schemas import (
     ParametersUpdatePayload,
     ProjectCreate,
     ProjectResponse,
+    ProjectUpdate,
     RestoreFilteredRequest,
+    TransactionCreate,
     TransactionMoveRequest,
     TransactionRenameRequest,
 )
@@ -48,16 +52,25 @@ from api.worker import JobWorker, _config_from_job_json, persist_pipeline_output
 from correlateiq.align import align_runs
 from correlateiq.config import CorrelateConfig, load_config
 from correlateiq.diff import diff_aligned_pairs
-from correlateiq.extractors import is_sensitive_field, mask_value, validate_correlation_edit
+from correlateiq.extractors import (
+    is_sensitive_field,
+    mask_value,
+    to_camel_var_name,
+    validate_correlation_edit,
+)
 from correlateiq.filters import filter_requests
 from correlateiq.grouping import validate_transaction_move
 from correlateiq.ingest import check_readiness, parse_jtl
+from correlateiq.jmx_reader import parse_recorded_jmx
 from correlateiq.model import (
+    Correlation,
     CorrelationStatus,
     DiffClassification,
+    ExtractorType,
     PipelineResult,
     ReadinessMode,
     ReadinessReport,
+    Transaction,
     UserInputRow,
     ValueLocation,
 )
@@ -173,14 +186,57 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/projects", response_model=ProjectResponse, status_code=201)
     def create_project(payload: ProjectCreate) -> ProjectResponse:
+        clean_name = payload.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=422, detail="Project name cannot be empty.")
         with Session(engine) as session:
-            proj = Project(name=payload.name.strip())
+            proj = Project(name=clean_name)
             session.add(proj)
             session.commit()
             session.refresh(proj)
             return ProjectResponse(
                 id=proj.id, name=proj.name, created_at=proj.created_at, job_count=0
             )
+
+    @app.patch("/api/projects/{project_id}", response_model=ProjectResponse)
+    def update_project(project_id: str, payload: ProjectUpdate) -> ProjectResponse:
+        clean_name = payload.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=422, detail="Project name cannot be empty.")
+        with Session(engine) as session:
+            proj = session.get(Project, project_id)
+            if proj is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            proj.name = clean_name
+            session.add(proj)
+            session.commit()
+            session.refresh(proj)
+            job_count = len(session.exec(select(Job).where(Job.project_id == project_id)).all())
+            return ProjectResponse(
+                id=proj.id,
+                name=proj.name,
+                created_at=proj.created_at,
+                job_count=job_count,
+            )
+
+    @app.delete("/api/projects/{project_id}", status_code=204)
+    def delete_project(project_id: str) -> PlainTextResponse:
+        with Session(engine) as session:
+            proj = session.get(Project, project_id)
+            if proj is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            jobs = session.exec(select(Job).where(Job.project_id == project_id)).all()
+            for job in jobs:
+                for model_cls in (Artifact, CorrelationRecord, ParameterRecord):
+                    for row in session.exec(
+                        select(model_cls).where(model_cls.job_id == job.id)
+                    ).all():
+                        session.delete(row)
+                session.delete(job)
+            session.delete(proj)
+            session.commit()
+            shutil.rmtree(root_dir / project_id, ignore_errors=True)
+        return PlainTextResponse("", status_code=204)
 
     @app.get("/api/projects", response_model=list[ProjectResponse])
     def list_projects() -> list[ProjectResponse]:
@@ -235,6 +291,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         run1: Annotated[UploadFile, File(...)],
         run2: Annotated[UploadFile, File(...)],
         inputs: Annotated[UploadFile | None, File()] = None,
+        recorded_jmx: Annotated[UploadFile | None, File()] = None,
     ) -> JobResponse:
         with Session(engine) as session:
             proj = session.get(Project, project_id)
@@ -256,6 +313,19 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 parsed_rows = parse_inputs_csv_text(inputs_dest.read_text(encoding="utf-8-sig"))
                 user_inputs_list = [r.model_dump() for r in parsed_rows]
 
+            has_recorded_jmx = False
+            if recorded_jmx is not None and recorded_jmx.filename:
+                jmx_dest = job_dir / "recorded.jmx"
+                _save_upload_limited(recorded_jmx, jmx_dest, cfg.storage.max_upload_mb)
+                try:
+                    parse_recorded_jmx(jmx_dest)
+                except ValueError as exc:
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    raise HTTPException(
+                        status_code=422, detail=f"Invalid recorded JMX: {exc}"
+                    ) from exc
+                has_recorded_jmx = True
+
             r1_rep = check_readiness(run1_dest, max_file_size_mb=cfg.storage.max_upload_mb)
             r2_rep = check_readiness(run2_dest, max_file_size_mb=cfg.storage.max_upload_mb)
             both_full = (
@@ -275,7 +345,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
             job.readiness_run1_json = r1_rep.model_dump_json()
             job.readiness_run2_json = r2_rep.model_dump_json()
-            job.config_json = json.dumps({"user_inputs": user_inputs_list})
+            job.config_json = json.dumps(
+                {"user_inputs": user_inputs_list, "has_recorded_jmx": has_recorded_jmx}
+            )
             session.add(job)
             session.commit()
             session.refresh(job)
@@ -472,6 +544,166 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 is_sensitive=is_sens,
             )
 
+    @app.post("/api/jobs/{job_id}/correlations", response_model=CorrelationOut, status_code=201)
+    def create_correlation(job_id: str, payload: CorrelationCreate) -> CorrelationOut:
+        with Session(engine) as session:
+            job = session.get(Job, job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            job_dir = root_dir / job.project_id / job.id
+            result = _load_result_json(job_dir)
+            if result is None:
+                raise HTTPException(status_code=400, detail="Job has not produced pipeline output.")
+
+            try:
+                ext_type = ExtractorType(payload.extractor_type)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail="extractor_type must be JSONPostProcessor, RegexExtractor, or HtmlExtractor.",  # noqa: E501
+                ) from exc
+
+            if payload.scope_target not in {"body", "headers"}:
+                raise HTTPException(
+                    status_code=422, detail="scope_target must be 'body' or 'headers'."
+                )
+
+            src_req = next(
+                (r for r in result.run1_kept if r.index == payload.source_request_index),
+                None,
+            )
+            if src_req is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Source request index {payload.source_request_index} not found.",
+                )
+
+            raw_var = payload.var_name.strip()
+            if not raw_var:
+                raise HTTPException(status_code=422, detail="Variable name cannot be empty.")
+            var_name = (
+                raw_var
+                if raw_var.startswith("DC_")
+                else to_camel_var_name(raw_var, prefix="DC_")
+            )
+
+            used_in = list(payload.used_in_requests)
+            if not used_in and payload.sample_run1:
+                needle = payload.sample_run1
+                for req in result.run1_kept:
+                    if req.index <= src_req.index:
+                        continue
+                    blob = " ".join(
+                        [
+                            req.path,
+                            req.raw_url,
+                            req.body,
+                            " ".join(f"{k}={v}" for k, v in req.query_params),
+                            " ".join(f"{k}={v}" for k, v in req.form_params),
+                            " ".join(f"{k}: {v}" for k, v in req.request_headers.items()),
+                        ]
+                    )
+                    if needle in blob:
+                        used_in.append(req.index)
+
+            corr_id = f"corr_manual_{uuid4().hex[:8]}"
+            new_corr = Correlation(
+                id=corr_id,
+                var_name=var_name,
+                correlation_type="correlation",
+                source_request_index=src_req.index,
+                source_request_label=f"{src_req.method} {src_req.path}",
+                extractor_type=ext_type,
+                expression=payload.expression,
+                match_number=payload.match_number,
+                default_value=f"NOT_FOUND_{var_name}",
+                scope_target=payload.scope_target,
+                confidence=1.0,
+                validated=True,
+                status=CorrelationStatus.APPROVED,
+                reason="Manually created correlation.",
+                sample_run1=payload.sample_run1,
+                sample_run2=payload.sample_run2,
+                used_in_requests=used_in,
+                context_snippet=src_req.response_data[:200] if src_req.response_data else "",
+            )
+            if payload.sample_run1 and payload.sample_run2:
+                new_corr = validate_correlation_edit(new_corr, result.run1_kept, result.run2_kept)
+                # Preserve validated state accurately for manual creation
+                if not new_corr.validated:
+                    new_corr = new_corr.model_copy(
+                        update={
+                            "status": CorrelationStatus.NEEDS_REVIEW,
+                            "reason": (
+                                "Manual extractor did not match both Run 1 and Run 2 samples."
+                            ),
+                        }
+                    )
+
+            result.correlations.append(new_corr)
+            cfg, _, _ = _config_from_job_json(job.config_json)
+            new_result = regenerate_artifacts(result, config=cfg)
+            persist_pipeline_outputs(session, job, job_dir, new_result)
+            session.refresh(job)
+
+            rec_id = f"{job.id}_{corr_id}"
+            rec = session.get(CorrelationRecord, rec_id)
+            if rec is None:
+                raise HTTPException(
+                    status_code=500, detail="Failed to persist created correlation."
+                )
+            s1, is_sens = _mask_display(rec.sample_run1, rec.var_name, cfg)
+            s2, _ = _mask_display(rec.sample_run2, rec.var_name, cfg)
+            snip = _mask_snippet(
+                rec.context_snippet, rec.sample_run1, rec.sample_run2, rec.var_name, cfg
+            )
+            return CorrelationOut(
+                id=rec.id,
+                corr_key=rec.corr_key,
+                var_name=rec.var_name,
+                correlation_type=rec.correlation_type,
+                source_request=rec.source_request,
+                source_request_index=rec.source_request_index,
+                expression=rec.expression,
+                extractor_type=rec.extractor_type,
+                match_number=rec.match_number,
+                scope_target=rec.scope_target,
+                confidence=rec.confidence,
+                validated=rec.validated,
+                status=rec.status,
+                reason=rec.reason,
+                sample_run1=s1,
+                sample_run2=s2,
+                used_in_requests=json.loads(rec.used_in_json),
+                context_snippet=snip,
+                suggested_function=rec.suggested_function,
+                is_sensitive=is_sens,
+            )
+
+    @app.delete("/api/jobs/{job_id}/correlations/{cid}", status_code=204)
+    def delete_correlation(job_id: str, cid: str) -> PlainTextResponse:
+        with Session(engine) as session:
+            job = session.get(Job, job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            rec = session.get(CorrelationRecord, cid)
+            if rec is None or rec.job_id != job_id:
+                raise HTTPException(status_code=404, detail="Correlation not found.")
+            job_dir = root_dir / job.project_id / job.id
+            result = _load_result_json(job_dir)
+            if result is None:
+                raise HTTPException(status_code=400, detail="Job has not produced pipeline output.")
+
+            before_len = len(result.correlations)
+            result.correlations = [c for c in result.correlations if c.id != rec.corr_key]
+            if len(result.correlations) == before_len:
+                raise HTTPException(status_code=404, detail="Correlation missing in result.")
+
+            cfg, _, _ = _config_from_job_json(job.config_json)
+            new_result = regenerate_artifacts(result, config=cfg)
+            persist_pipeline_outputs(session, job, job_dir, new_result)
+        return PlainTextResponse("", status_code=204)
+
     @app.post("/api/jobs/{job_id}/regenerate", response_model=JobResponse)
     def regenerate_job(job_id: str) -> JobResponse:
         with Session(engine) as session:
@@ -648,6 +880,33 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             session.refresh(job)
             return _build_job_response(session, job, root_dir)
 
+    @app.post("/api/jobs/{job_id}/transactions", response_model=JobResponse, status_code=201)
+    def create_transaction(job_id: str, payload: TransactionCreate) -> JobResponse:
+        clean_name = payload.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=422, detail="Transaction name cannot be empty.")
+        with Session(engine) as session:
+            job = session.get(Job, job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            job_dir = root_dir / job.project_id / job.id
+            result = _load_result_json(job_dir)
+            if result is None:
+                raise HTTPException(status_code=400, detail="Job has no pipeline result.")
+
+            new_tx = Transaction(
+                id=f"tx_{uuid4().hex[:8]}",
+                name=clean_name,
+                request_indices=[],
+                sampler_names={},
+            )
+            result.transactions.append(new_tx)
+            cfg, _, _ = _config_from_job_json(job.config_json)
+            new_result = regenerate_artifacts(result, config=cfg)
+            persist_pipeline_outputs(session, job, job_dir, new_result)
+            session.refresh(job)
+            return _build_job_response(session, job, root_dir)
+
     @app.patch("/api/jobs/{job_id}/transactions/{tx_id}", response_model=JobResponse)
     def rename_transaction(
         job_id: str, tx_id: str, payload: TransactionRenameRequest
@@ -670,6 +929,52 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if not found:
                 raise HTTPException(status_code=404, detail="Transaction not found.")
 
+            cfg, _, _ = _config_from_job_json(job.config_json)
+            new_result = regenerate_artifacts(result, config=cfg)
+            persist_pipeline_outputs(session, job, job_dir, new_result)
+            session.refresh(job)
+            return _build_job_response(session, job, root_dir)
+
+    @app.delete("/api/jobs/{job_id}/transactions/{tx_id}", response_model=JobResponse)
+    def delete_transaction(job_id: str, tx_id: str) -> JobResponse:
+        with Session(engine) as session:
+            job = session.get(Job, job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            job_dir = root_dir / job.project_id / job.id
+            result = _load_result_json(job_dir)
+            if result is None:
+                raise HTTPException(status_code=400, detail="Job has no pipeline result.")
+
+            target_idx = next(
+                (i for i, tx in enumerate(result.transactions) if tx.id == tx_id),
+                None,
+            )
+            if target_idx is None:
+                raise HTTPException(status_code=404, detail="Transaction not found.")
+            if len(result.transactions) <= 1 and result.transactions[target_idx].request_indices:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cannot delete the only remaining transaction containing samplers.",
+                )
+
+            victim = result.transactions[target_idx]
+            remaining = [tx for i, tx in enumerate(result.transactions) if i != target_idx]
+            if victim.request_indices and remaining:
+                # Merge samplers into preceding transaction (or first) to preserve request order
+                merge_pos = max(0, target_idx - 1)
+                receiver = remaining[merge_pos]
+                merged_indices = (
+                    receiver.request_indices + victim.request_indices
+                    if target_idx > 0
+                    else victim.request_indices + receiver.request_indices
+                )
+                merged_names = {**receiver.sampler_names, **victim.sampler_names}
+                remaining[merge_pos] = receiver.model_copy(
+                    update={"request_indices": merged_indices, "sampler_names": merged_names}
+                )
+
+            result.transactions = remaining
             cfg, _, _ = _config_from_job_json(job.config_json)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
@@ -892,6 +1197,20 @@ def _build_job_response(session: Session, job: Job, root_dir: Path) -> JobRespon
     raw_mode = str(cfg_dict.get("param_mode") or cfg.parameterization.mode)
     norm_mode = raw_mode if raw_mode in {"csv", "udv"} else "csv"
 
+    has_recorded_jmx = (
+        bool(cfg_dict.get("has_recorded_jmx")) or (job_dir / "recorded.jmx").is_file()
+    )
+    rec_matched = (
+        int(result.metadata["recorded_jmx_matched"])
+        if result is not None and "recorded_jmx_matched" in result.metadata
+        else None
+    )
+    rec_total = (
+        int(result.metadata["recorded_jmx_samplers_total"])
+        if result is not None and "recorded_jmx_samplers_total" in result.metadata
+        else None
+    )
+
     return JobResponse(
         id=job.id,
         project_id=job.project_id,
@@ -912,6 +1231,9 @@ def _build_job_response(session: Session, job: Job, root_dir: Path) -> JobRespon
         transactions=transactions,
         users_csv_preview=users_csv_preview,
         artifacts=artifacts,
+        has_recorded_jmx=has_recorded_jmx,
+        recorded_jmx_matched=rec_matched,
+        recorded_jmx_samplers_total=rec_total,
     )
 
 

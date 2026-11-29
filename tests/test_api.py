@@ -237,3 +237,185 @@ def test_api_suggest_and_promote_parameters_after_run(tmp_path: Path) -> None:
         udv_bundle = client.get(f"/api/jobs/{job_id}/download/bundle.zip")
         with zipfile.ZipFile(BytesIO(udv_bundle.content)) as zf:
             assert "enhanced script/data/users.csv" not in zf.namelist()
+
+
+def test_api_full_crud_projects_correlations_parameters_transactions(tmp_path: Path) -> None:
+    fixtures = generate_standard_fixtures(tmp_path / "fx")
+    app = create_app(data_dir=tmp_path / "data")
+
+    with TestClient(app) as client:
+        # 1. Project Create -> Read -> Update -> Delete
+        assert client.post("/api/projects", json={"name": "   "}).status_code == 422
+        p_create = client.post("/api/projects", json={"name": "CRUD Project"})
+        assert p_create.status_code == 201
+        pid = p_create.json()["id"]
+
+        p_patch = client.patch(f"/api/projects/{pid}", json={"name": "CRUD Project Renamed"})
+        assert p_patch.status_code == 200
+        assert p_patch.json()["name"] == "CRUD Project Renamed"
+
+        # 2. Job Create & Run
+        with (
+            fixtures["run1"].open("rb") as f1,
+            fixtures["run2"].open("rb") as f2,
+            fixtures["inputs"].open("rb") as f3,
+        ):
+            job_id = client.post(
+                f"/api/projects/{pid}/jobs",
+                files={
+                    "run1": ("run1.xml", f1, "application/xml"),
+                    "run2": ("run2.xml", f2, "application/xml"),
+                    "inputs": ("inputs.csv", f3, "text/csv"),
+                },
+            ).json()["id"]
+
+        assert client.post(f"/api/jobs/{job_id}/run").status_code == 200
+        done = _wait_for_job(client, job_id)
+        assert done["summary"]["parameters_count"] == 1
+
+        # 3. Correlation Create -> Read -> Delete
+        corr_create = client.post(
+            f"/api/jobs/{job_id}/correlations",
+            json={
+                "var_name": "customSession",
+                "source_request_index": 0,
+                "extractor_type": "RegexExtractor",
+                "expression": "token=([a-z0-9]+)",
+                "scope_target": "body",
+            },
+        )
+        assert corr_create.status_code == 201
+        new_corr = corr_create.json()
+        assert new_corr["var_name"] == "DC_customSession"
+        listed_corrs = client.get(f"/api/jobs/{job_id}/correlations").json()
+        assert any(c["id"] == new_corr["id"] for c in listed_corrs)
+        assert "DC_customSession" in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+
+        corr_del = client.delete(f"/api/jobs/{job_id}/correlations/{new_corr['id']}")
+        assert corr_del.status_code == 204
+        after_del = client.get(f"/api/jobs/{job_id}/correlations").json()
+        assert all(c["id"] != new_corr["id"] for c in after_del)
+        assert "DC_customSession" not in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+
+        # 4. Parameter Delete reverts USER_INPUT diff and clears users.csv
+        param_clear = client.put(
+            f"/api/jobs/{job_id}/parameters",
+            json={"param_mode": "csv", "user_inputs": []},
+        )
+        assert param_clear.status_code == 200
+        assert param_clear.json()["summary"]["parameters_count"] == 0
+        assert param_clear.json()["users_csv_preview"] == ""
+        assert "${DP_username}" not in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+
+        # 5. Transaction Create -> Rename -> Delete
+        tx_add = client.post(f"/api/jobs/{job_id}/transactions", json={"name": "T03_CustomStep"})
+        assert tx_add.status_code == 201
+        txs = tx_add.json()["transactions"]
+        created_tx = next(t for t in txs if t["name"] == "T03_CustomStep")
+        tx_del = client.delete(f"/api/jobs/{job_id}/transactions/{created_tx['id']}")
+        assert tx_del.status_code == 200
+        assert all(t["id"] != created_tx["id"] for t in tx_del.json()["transactions"])
+
+        # 6. Project Delete cascades jobs and removes project directory
+        proj_del = client.delete(f"/api/projects/{pid}")
+        assert proj_del.status_code == 204
+        assert client.get(f"/api/jobs/{job_id}").status_code == 404
+        assert client.get("/api/projects").json() == []
+        assert not (tmp_path / "data" / pid).exists()
+
+
+def test_api_recorded_jmx_maps_transactions_and_rejects_invalid_jmx(tmp_path: Path) -> None:
+    fixtures = generate_standard_fixtures(tmp_path / "fx")
+    recorded_jmx = """<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan testname="Plan" enabled="true"/>
+    <hashTree>
+      <ThreadGroup testname="TG" enabled="true"/>
+      <hashTree>
+        <TransactionController testname="TX_01_LaunchLogin" enabled="true"/>
+        <hashTree>
+          <HTTPSamplerProxy testname="login_page" enabled="true">
+            <stringProp name="HTTPSampler.method">GET</stringProp>
+            <stringProp name="HTTPSampler.path">/login</stringProp>
+          </HTTPSamplerProxy>
+          <hashTree/>
+        </hashTree>
+        <TransactionController testname="TX_02_DoLogin" enabled="true"/>
+        <hashTree>
+          <HTTPSamplerProxy testname="login_post" enabled="true">
+            <stringProp name="HTTPSampler.method">POST</stringProp>
+            <stringProp name="HTTPSampler.path">/login</stringProp>
+          </HTTPSamplerProxy>
+          <hashTree/>
+        </hashTree>
+        <TransactionController testname="TX_03_OrderFlow" enabled="true"/>
+        <hashTree>
+          <HTTPSamplerProxy testname="order_post" enabled="true">
+            <stringProp name="HTTPSampler.method">POST</stringProp>
+            <stringProp name="HTTPSampler.path">/api/order</stringProp>
+          </HTTPSamplerProxy>
+          <hashTree/>
+          <HTTPSamplerProxy testname="order_get" enabled="true">
+            <stringProp name="HTTPSampler.method">GET</stringProp>
+            <stringProp name="HTTPSampler.path">/api/order/888</stringProp>
+          </HTTPSamplerProxy>
+          <hashTree/>
+        </hashTree>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>
+"""
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Recorded JMX Flow"}).json()["id"]
+
+        # Reject invalid JMX upload
+        with fixtures["run1"].open("rb") as f1, fixtures["run2"].open("rb") as f2:
+            bad_resp = client.post(
+                f"/api/projects/{pid}/jobs",
+                files={
+                    "run1": ("run1.xml", f1, "application/xml"),
+                    "run2": ("run2.xml", f2, "application/xml"),
+                    "recorded_jmx": ("bad.jmx", b"<notAJmx/>", "application/xml"),
+                },
+            )
+        assert bad_resp.status_code == 422
+
+        # Upload valid non-correlated JMX alongside run1 and run2
+        with fixtures["run1"].open("rb") as f1, fixtures["run2"].open("rb") as f2:
+            ok_resp = client.post(
+                f"/api/projects/{pid}/jobs",
+                files={
+                    "run1": ("run1.xml", f1, "application/xml"),
+                    "run2": ("run2.xml", f2, "application/xml"),
+                    "recorded_jmx": (
+                        "recorded.jmx",
+                        recorded_jmx.encode("utf-8"),
+                        "application/xml",
+                    ),
+                },
+            )
+        assert ok_resp.status_code == 201
+        job = ok_resp.json()
+        assert job["has_recorded_jmx"] is True
+        job_id = job["id"]
+
+        assert client.post(f"/api/jobs/{job_id}/run").status_code == 200
+        done = _wait_for_job(client, job_id)
+        assert done["recorded_jmx_matched"] == 4
+        assert [(tx["name"], tx["request_indices"]) for tx in done["transactions"]] == [
+            ("TX_01_LaunchLogin", [0]),
+            ("TX_02_DoLogin", [1]),
+            ("TX_03_OrderFlow", [2, 3]),
+        ]
+
+        jmx_text = client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+        assert 'testname="TX_01_LaunchLogin"' in jmx_text
+        assert 'testname="TX_02_DoLogin"' in jmx_text
+        assert 'testname="TX_03_OrderFlow"' in jmx_text
+
+        bundle = client.get(f"/api/jobs/{job_id}/download/bundle.zip")
+        with zipfile.ZipFile(BytesIO(bundle.content)) as zf:
+            assert "recorded script/recorded.jmx" in zf.namelist()

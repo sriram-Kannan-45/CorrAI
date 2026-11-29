@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
-import { FolderPlus, ArrowRight, FileCode2, Clock } from "lucide-react";
+import { FolderPlus, ArrowRight, FileCode2, Clock, Edit3, Trash2, Check, X } from "lucide-react";
 import { api } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
@@ -14,6 +14,9 @@ interface DashboardPageProps {
 export function DashboardPage({ selectedProjectId, onSelectProject }: DashboardPageProps) {
   const [newName, setNewName] = useState("");
   const [showCreate, setShowCreate] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { pushToast } = useToast();
@@ -36,6 +39,41 @@ export function DashboardPage({ selectedProjectId, onSelectProject }: DashboardP
       setNewName("");
       setShowCreate(false);
       pushToast("success", `Project "${proj.name}" created.`);
+    },
+    onError: (err: Error) => pushToast("error", err.message),
+  });
+
+  const renameMutation = useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) => api.updateProject(id, name),
+    onSuccess: (proj) => {
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
+      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      setEditingId(null);
+      pushToast("success", `Project renamed to "${proj.name}".`);
+    },
+    onError: (err: Error) => pushToast("error", err.message),
+  });
+
+  const deleteProjectMutation = useMutation({
+    mutationFn: (id: string) => api.deleteProject(id),
+    onSuccess: (_res, deletedId) => {
+      setConfirmDeleteId(null);
+      if (selectedProjectId === deletedId) {
+        onSelectProject("");
+      }
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
+      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      pushToast("success", "Project and all associated jobs deleted.");
+    },
+    onError: (err: Error) => pushToast("error", err.message),
+  });
+
+  const deleteJobMutation = useMutation({
+    mutationFn: (id: string) => api.deleteJob(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
+      pushToast("success", "Job deleted.");
     },
     onError: (err: Error) => pushToast("error", err.message),
   });
@@ -128,9 +166,44 @@ export function DashboardPage({ selectedProjectId, onSelectProject }: DashboardP
                     : "border-slate-200 dark:border-slate-800 hover:border-slate-300"
                 }`}
               >
-                <div className="flex items-start justify-between">
-                  <div className="font-semibold text-base">{p.name}</div>
-                  <span className="text-xs rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-slate-600 dark:text-slate-300">
+                <div className="flex items-start justify-between gap-2">
+                  {editingId === p.id ? (
+                    <div
+                      className="flex items-center gap-1.5 flex-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="text"
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        aria-label={`Rename project ${p.name}`}
+                        className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-sm font-semibold"
+                      />
+                      <button
+                        type="button"
+                        aria-label="Save project name"
+                        onClick={() => {
+                          if (editName.trim()) {
+                            renameMutation.mutate({ id: p.id, name: editName.trim() });
+                          }
+                        }}
+                        className="p-1 text-emerald-600 hover:bg-emerald-50 rounded"
+                      >
+                        <Check className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Cancel rename"
+                        onClick={() => setEditingId(null)}
+                        className="p-1 text-slate-500 hover:bg-slate-100 rounded"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="font-semibold text-base truncate">{p.name}</div>
+                  )}
+                  <span className="text-xs rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-slate-600 dark:text-slate-300 shrink-0">
                     {p.job_count} jobs
                   </span>
                 </div>
@@ -138,7 +211,49 @@ export function DashboardPage({ selectedProjectId, onSelectProject }: DashboardP
                   <Clock className="h-3.5 w-3.5" />
                   {new Date(p.created_at).toLocaleString()}
                 </div>
-                <div className="mt-4 flex justify-end">
+                <div className="mt-4 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      aria-label={`Rename project ${p.name}`}
+                      onClick={() => {
+                        setEditingId(p.id);
+                        setEditName(p.name);
+                        setConfirmDeleteId(null);
+                      }}
+                      className="p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                    {confirmDeleteId === p.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => deleteProjectMutation.mutate(p.id)}
+                          disabled={deleteProjectMutation.isPending}
+                          className="rounded bg-red-600 hover:bg-red-700 text-white px-2 py-0.5 text-xs font-medium"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-xs"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label={`Delete project ${p.name}`}
+                        onClick={() => setConfirmDeleteId(p.id)}
+                        className="p-1.5 text-red-500 hover:text-red-700 rounded hover:bg-red-50 dark:hover:bg-red-950/30"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={(e) => {
@@ -200,13 +315,21 @@ export function DashboardPage({ selectedProjectId, onSelectProject }: DashboardP
                     <td className="px-4 py-3 text-xs text-slate-500">
                       {new Date(j.created_at).toLocaleString()}
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-4 py-3 text-right space-x-3 whitespace-nowrap">
                       <Link
                         to={`/jobs/${j.id}`}
                         className="text-brand-600 hover:underline font-medium text-xs"
                       >
                         Open
                       </Link>
+                      <button
+                        type="button"
+                        aria-label={`Delete job ${j.id}`}
+                        onClick={() => deleteJobMutation.mutate(j.id)}
+                        className="text-red-600 hover:text-red-700 inline-flex items-center align-middle"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </td>
                   </tr>
                 ))}

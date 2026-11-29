@@ -58,13 +58,27 @@ def run_cmd(
     inputs: Annotated[
         Path | None, typer.Option("--inputs", help="Optional inputs CSV file.")
     ] = None,
+    recorded_jmx: Annotated[
+        Path | None,
+        typer.Option(
+            "--jmx",
+            "--recorded-jmx",
+            help="Optional non-correlated JMX used to map APIs into Transaction Controllers.",
+        ),
+    ] = None,
     out: Annotated[Path, typer.Option("--out", help="Output directory.")] = Path("./out"),
 ) -> None:
     """Run the full correlation pipeline and write final.jmx, users.csv, and reports."""
     cfg = load_config(config)
     try:
-        result = run_pipeline(run1, run2, config=cfg, inputs_path=inputs)
-    except PipelineError as exc:
+        result = run_pipeline(
+            run1,
+            run2,
+            config=cfg,
+            inputs_path=inputs,
+            recorded_jmx_path=recorded_jmx,
+        )
+    except (PipelineError, ValueError) as exc:
         typer.echo(f"Pipeline stopped: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -73,6 +87,7 @@ def run_cmd(
         out,
         run1_path=run1,
         run2_path=run2,
+        recorded_jmx_path=recorded_jmx,
         param_mode=cfg.parameterization.mode,
     )
     typer.echo(

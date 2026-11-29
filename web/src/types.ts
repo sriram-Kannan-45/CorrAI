@@ -122,6 +122,9 @@ export interface Job {
   transactions: TransactionItem[];
   users_csv_preview: string;
   artifacts: string[];
+  has_recorded_jmx?: boolean;
+  recorded_jmx_matched?: number | null;
+  recorded_jmx_samplers_total?: number | null;
 }
 
 export interface JobListItem {

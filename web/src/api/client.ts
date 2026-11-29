@@ -36,6 +36,16 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
 
+  updateProject: (projectId: string, name: string) =>
+    requestJson<Project>(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }),
+
+  deleteProject: (projectId: string) =>
+    requestJson<void>(`/api/projects/${projectId}`, { method: "DELETE" }),
+
   listJobs: (projectId?: string) =>
     requestJson<JobListItem[]>(
       projectId ? `/api/jobs?project_id=${encodeURIComponent(projectId)}` : "/api/jobs"
@@ -48,7 +58,8 @@ export const api = {
     run1: File,
     run2: File,
     inputs: File | null,
-    onProgress?: (pct: number) => void
+    onProgress?: (pct: number) => void,
+    recordedJmx?: File | null
   ): Promise<Job> => {
     return new Promise((resolve, reject) => {
       const form = new FormData();
@@ -56,6 +67,9 @@ export const api = {
       form.append("run2", run2);
       if (inputs) {
         form.append("inputs", inputs);
+      }
+      if (recordedJmx) {
+        form.append("recorded_jmx", recordedJmx);
       }
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `/api/projects/${projectId}/jobs`);
@@ -125,6 +139,28 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  createCorrelation: (
+    jobId: string,
+    payload: {
+      var_name: string;
+      source_request_index: number;
+      extractor_type: string;
+      expression: string;
+      match_number?: number;
+      scope_target?: string;
+      sample_run1?: string;
+      sample_run2?: string;
+    }
+  ) =>
+    requestJson<CorrelationItem>(`/api/jobs/${jobId}/correlations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCorrelation: (jobId: string, cid: string) =>
+    requestJson<void>(`/api/jobs/${jobId}/correlations/${cid}`, { method: "DELETE" }),
+
   regenerateJob: (jobId: string) =>
     requestJson<Job>(`/api/jobs/${jobId}/regenerate`, { method: "POST" }),
 
@@ -160,12 +196,22 @@ export const api = {
       body: JSON.stringify({ request_index: requestIndex, target_tx_id: targetTxId }),
     }),
 
+  createTransaction: (jobId: string, name: string) =>
+    requestJson<Job>(`/api/jobs/${jobId}/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }),
+
   renameTransaction: (jobId: string, txId: string, name: string) =>
     requestJson<Job>(`/api/jobs/${jobId}/transactions/${txId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
     }),
+
+  deleteTransaction: (jobId: string, txId: string) =>
+    requestJson<Job>(`/api/jobs/${jobId}/transactions/${txId}`, { method: "DELETE" }),
 
   deleteJob: (jobId: string) =>
     requestJson<void>(`/api/jobs/${jobId}`, { method: "DELETE" }),
