@@ -14,6 +14,7 @@ from uuid import uuid4
 import yaml
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session, col, select
@@ -167,6 +168,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.engine = engine
     app.state.data_dir = root_dir
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[

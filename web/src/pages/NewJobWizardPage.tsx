@@ -10,6 +10,8 @@ import {
   Trash2,
   Play,
   RotateCcw,
+  FileCode,
+  FileSpreadsheet,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useToast } from "../components/Toast";
@@ -62,7 +64,6 @@ export function NewJobWizardPage({
   const [txNamesRaw, setTxNamesRaw] = useState("");
   const [appHost, setAppHost] = useState("");
 
-  // Step 4 Filter & Rule states
   const [excludeExtensions, setExcludeExtensions] = useState(DEFAULT_EXTENSIONS);
   const [excludeHosts, setExcludeHosts] = useState(DEFAULT_EXCLUDE_HOSTS);
   const [excludeRegex, setExcludeRegex] = useState("");
@@ -76,7 +77,6 @@ export function NewJobWizardPage({
     queryFn: api.listProjects,
   });
 
-  // Poll job while on Step 5 (index 4)
   useEffect(() => {
     if (step !== 4 || !job) return;
     if (job.status === "done" || job.status === "review") {
@@ -97,7 +97,7 @@ export function NewJobWizardPage({
       } catch {
         // ignore transient poll error
       }
-    }, 350);
+    }, 600);
     return () => clearInterval(timer);
   }, [step, job, navigate, queryClient]);
 
@@ -144,6 +144,7 @@ export function NewJobWizardPage({
           .catch(() => {});
       }
       queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
       setStep(1);
     } catch (err) {
       pushToast("error", (err as Error).message);
@@ -254,33 +255,43 @@ export function NewJobWizardPage({
       <div
         className={`rounded-xl border p-4 ${
           isFull
-            ? "border-emerald-300 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-950/30"
-            : "border-red-300 bg-red-50/60 dark:border-red-800 dark:bg-red-950/30"
+            ? "border-emerald-200 bg-emerald-50/40 dark:border-emerald-800/70 dark:bg-emerald-950/20"
+            : "border-red-200 bg-red-50/50 dark:border-red-800/70 dark:bg-red-950/20"
         }`}
       >
         <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-2 font-semibold">
+          <div className="flex items-center gap-2 font-semibold text-sm">
             {isFull ? (
-              <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
             ) : (
-              <XCircle className="h-5 w-5 text-red-600" />
+              <XCircle className="h-4 w-4 text-red-600" />
             )}
             <span>{title}</span>
           </div>
-          <span className="text-xs font-mono px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900">
+          <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/[0.1]">
             {rep.mode} ({rep.detected_format.toUpperCase()})
           </span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs mt-3">
-          <div>Samples: <strong>{rep.sample_count}</strong></div>
-          <div>Bodies: <strong>{rep.has_response_data ? "Yes" : "Missing"}</strong></div>
-          <div>Req Headers: <strong>{rep.has_request_headers ? "Yes" : "Missing"}</strong></div>
-          <div>Resp Headers: <strong>{rep.has_response_headers ? "Yes" : "Missing"}</strong></div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs mt-3 tabular-nums">
+          <div>
+            Samples: <strong>{rep.sample_count}</strong>
+          </div>
+          <div>
+            Bodies: <strong>{rep.has_response_data ? "Yes" : "Missing"}</strong>
+          </div>
+          <div>
+            Req Headers: <strong>{rep.has_request_headers ? "Yes" : "Missing"}</strong>
+          </div>
+          <div>
+            Resp Headers: <strong>{rep.has_response_headers ? "Yes" : "Missing"}</strong>
+          </div>
         </div>
         {!isFull && (
           <div className="mt-3 space-y-2">
             {rep.reasons.map((r, i) => (
-              <p key={i} className="text-xs text-red-800 dark:text-red-200">{r}</p>
+              <p key={i} className="text-xs text-red-800 dark:text-red-200">
+                {r}
+              </p>
             ))}
             <p className="text-xs text-slate-600 dark:text-slate-300">{rep.guidance}</p>
             <div className="relative rounded-lg bg-slate-900 text-slate-100 p-3 text-xs font-mono overflow-x-auto">
@@ -300,25 +311,27 @@ export function NewJobWizardPage({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 max-w-5xl">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">New Correlation Job</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+          New Correlation Job
+        </h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
           Upload two runs of the same business flow to extract dynamic values and generate JMX.
         </p>
       </div>
 
       {/* Stepper */}
-      <ol className="grid grid-cols-5 gap-2">
+      <ol className="grid grid-cols-2 sm:grid-cols-5 gap-2">
         {STEPS.map((label, idx) => (
           <li
             key={label}
-            className={`rounded-lg border px-3 py-2 text-xs font-medium text-center ${
+            className={`rounded-xl border px-3 py-2.5 text-xs font-semibold text-center transition-colors ${
               idx === step
-                ? "border-brand-600 bg-brand-50 text-brand-700 dark:bg-brand-600/20 dark:text-brand-100"
+                ? "border-brand-500 bg-brand-50 text-brand-700 ring-1 ring-brand-500/20 dark:bg-brand-500/15 dark:text-brand-200"
                 : idx < step
-                ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
-                : "border-slate-200 dark:border-slate-800 text-slate-500"
+                ? "border-emerald-200 bg-emerald-50/70 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/30 dark:text-emerald-300"
+                : "border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#111827] text-slate-500"
             }`}
           >
             {label}
@@ -326,7 +339,7 @@ export function NewJobWizardPage({
         ))}
       </ol>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-sm">
+      <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#111827] p-6 shadow-card">
         {step === 0 && (
           <div className="space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -343,11 +356,19 @@ export function NewJobWizardPage({
                     const dropped = e.dataTransfer.files?.[0];
                     if (dropped) slot.setter(dropped);
                   }}
-                  className="cursor-pointer rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-brand-500 p-6 flex flex-col items-center text-center transition"
+                  className={`cursor-pointer rounded-xl border-2 border-dashed p-6 flex flex-col items-center text-center transition-colors ${
+                    slot.file
+                      ? "border-emerald-400 bg-emerald-50/40 dark:border-emerald-700 dark:bg-emerald-950/20"
+                      : "border-slate-200 dark:border-white/[0.12] hover:border-brand-500 bg-slate-50/50 dark:bg-white/[0.01]"
+                  }`}
                 >
-                  <UploadCloud className="h-8 w-8 text-brand-600 mb-2" />
-                  <span className="font-medium text-sm">{slot.label}</span>
-                  <span className="text-xs text-slate-500 mt-1">
+                  <UploadCloud
+                    className={`h-8 w-8 mb-2 ${
+                      slot.file ? "text-emerald-600" : "text-brand-600 dark:text-brand-400"
+                    }`}
+                  />
+                  <span className="font-semibold text-sm">{slot.label}</span>
+                  <span className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                     {slot.file
                       ? `${slot.file.name} (${(slot.file.size / 1024).toFixed(1)} KB)`
                       : "Drag & drop XML JTL here, or click to browse"}
@@ -364,8 +385,12 @@ export function NewJobWizardPage({
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-sm font-medium mb-1" htmlFor="recorded-jmx-upload">
+              <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/50 dark:bg-white/[0.02] p-4">
+                <label
+                  className="flex items-center gap-2 text-xs font-semibold mb-1.5"
+                  htmlFor="recorded-jmx-upload"
+                >
+                  <FileCode className="h-4 w-4 text-brand-600 dark:text-brand-400" />
                   Optional Non-Correlated JMX (for Transaction Controllers)
                 </label>
                 <div className="flex items-center gap-2">
@@ -374,7 +399,7 @@ export function NewJobWizardPage({
                     type="file"
                     accept=".jmx,.xml"
                     onChange={(e) => setRecordedJmxFile(e.target.files?.[0] || null)}
-                    className="text-sm text-slate-600 dark:text-slate-300"
+                    className="text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-brand-50 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-brand-700 dark:file:bg-brand-500/20 dark:file:text-brand-200"
                   />
                   {recordedJmxFile && (
                     <button
@@ -386,12 +411,17 @@ export function NewJobWizardPage({
                     </button>
                   )}
                 </div>
-                <p className="text-[11px] text-slate-500 mt-1">
-                  If provided, APIs are automatically mapped into the Transaction Controllers from your recorded JMX.
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  Maps kept APIs automatically into the Transaction Controllers from your recorded script.
                 </p>
               </div>
-              <div>
-                <label className="block text-sm font-medium mb-1" htmlFor="inputs-csv-upload">
+
+              <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/50 dark:bg-white/[0.02] p-4">
+                <label
+                  className="flex items-center gap-2 text-xs font-semibold mb-1.5"
+                  htmlFor="inputs-csv-upload"
+                >
+                  <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
                   Optional Inputs CSV (field, run1_value, run2_value, where_used)
                 </label>
                 <input
@@ -399,16 +429,16 @@ export function NewJobWizardPage({
                   type="file"
                   accept=".csv"
                   onChange={(e) => setInputsFile(e.target.files?.[0] || null)}
-                  className="text-sm text-slate-600 dark:text-slate-300"
+                  className="text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-slate-200/70 file:px-2.5 file:py-1 file:text-xs file:font-medium dark:file:bg-slate-800 dark:file:text-slate-200"
                 />
               </div>
             </div>
 
             {uploading && (
-              <div className="space-y-1">
-                <div className="flex justify-between text-xs">
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-xs font-medium">
                   <span>Uploading &amp; checking readiness...</span>
-                  <span>{uploadPct}%</span>
+                  <span className="tabular-nums">{uploadPct}%</span>
                 </div>
                 <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
@@ -424,7 +454,7 @@ export function NewJobWizardPage({
                 type="button"
                 disabled={uploading || !run1File || !run2File}
                 onClick={handleUpload}
-                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2.5 text-sm font-medium disabled:opacity-50"
+                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2.5 text-sm font-medium disabled:opacity-50 shadow-sm transition-colors"
               >
                 {uploading ? "Uploading..." : "Upload & Check Readiness"}
               </button>
@@ -437,7 +467,7 @@ export function NewJobWizardPage({
             {renderReadinessCard("Run 1 Readiness", job.readiness_run1)}
             {renderReadinessCard("Run 2 Readiness", job.readiness_run2)}
             {job.has_recorded_jmx && (
-              <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
                 <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
                 <span>
                   Non-correlated JMX attached — Transaction Controllers will be mapped automatically from your recorded script.
@@ -449,7 +479,7 @@ export function NewJobWizardPage({
               <button
                 type="button"
                 onClick={() => setStep(0)}
-                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm"
+                className="rounded-lg border border-slate-200 dark:border-white/[0.1] px-4 py-2 text-sm"
               >
                 Re-upload Files
               </button>
@@ -462,7 +492,7 @@ export function NewJobWizardPage({
                     void detectDifferingInputs();
                   }
                 }}
-                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium disabled:opacity-40"
+                className="rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium disabled:opacity-40 shadow-sm"
               >
                 Continue to Inputs
               </button>
@@ -474,10 +504,10 @@ export function NewJobWizardPage({
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="font-semibold">User Input Parameters</h2>
+                <h2 className="font-semibold text-sm">User Input Parameters</h2>
                 <p className="text-xs text-slate-500">
-                  Values typed in Run 1 &amp; Run 2 become <code>{"${field}"}</code> fed by{" "}
-                  <code>users.csv</code>.
+                  Values typed in Run 1 &amp; Run 2 become <code>{"${DP_field}"}</code> fed by{" "}
+                  <code>users.csv</code> or Test Plan UDVs.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -489,7 +519,7 @@ export function NewJobWizardPage({
                 >
                   {detectingInputs ? "Detecting..." : "Detect Inputs from JTLs"}
                 </button>
-                <label className="cursor-pointer rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800">
+                <label className="cursor-pointer rounded-lg border border-slate-200 dark:border-white/[0.1] px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800">
                   Import CSV
                   <input type="file" accept=".csv" className="hidden" onChange={handleCsvTextImport} />
                 </label>
@@ -515,16 +545,16 @@ export function NewJobWizardPage({
               <select
                 value={paramMode}
                 onChange={(e) => setParamMode(e.target.value as "csv" | "udv")}
-                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs"
+                className="rounded-lg border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
               >
                 <option value="csv">CSV Data Set Config (data/users.csv)</option>
                 <option value="udv">User Defined Variables (TestPlan)</option>
               </select>
             </div>
 
-            <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+            <div className="overflow-x-auto border border-slate-200/80 dark:border-white/[0.08] rounded-lg">
               <table className="w-full text-sm">
-                <thead className="bg-slate-50 dark:bg-slate-800 text-xs uppercase text-slate-500">
+                <thead className="bg-slate-50/80 dark:bg-white/[0.02] text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
                     <th className="px-3 py-2 text-left">Field</th>
                     <th className="px-3 py-2 text-left">Run 1 Value</th>
@@ -533,7 +563,7 @@ export function NewJobWizardPage({
                     <th className="px-3 py-2"></th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05]">
                   {userInputs.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="px-3 py-4 text-center text-xs text-slate-500">
@@ -552,7 +582,7 @@ export function NewJobWizardPage({
                               )
                             }
                             placeholder="username"
-                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                            className="w-full rounded border border-slate-200 dark:border-white/[0.1] bg-transparent px-2 py-1 text-xs font-mono"
                           />
                         </td>
                         <td className="p-2">
@@ -566,7 +596,7 @@ export function NewJobWizardPage({
                               )
                             }
                             placeholder="alice"
-                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                            className="w-full rounded border border-slate-200 dark:border-white/[0.1] bg-transparent px-2 py-1 text-xs font-mono"
                           />
                         </td>
                         <td className="p-2">
@@ -580,7 +610,7 @@ export function NewJobWizardPage({
                               )
                             }
                             placeholder="bob"
-                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                            className="w-full rounded border border-slate-200 dark:border-white/[0.1] bg-transparent px-2 py-1 text-xs font-mono"
                           />
                         </td>
                         <td className="p-2">
@@ -594,7 +624,7 @@ export function NewJobWizardPage({
                               )
                             }
                             placeholder="POST /login"
-                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1 text-xs"
+                            className="w-full rounded border border-slate-200 dark:border-white/[0.1] bg-transparent px-2 py-1 text-xs"
                           />
                         </td>
                         <td className="p-2 text-right">
@@ -624,7 +654,7 @@ export function NewJobWizardPage({
                   value={txNamesRaw}
                   onChange={(e) => setTxNamesRaw(e.target.value)}
                   placeholder="Login, Order"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
               <div>
@@ -635,7 +665,7 @@ export function NewJobWizardPage({
                   value={appHost}
                   onChange={(e) => setAppHost(e.target.value)}
                   placeholder="https://app.example.local:8080"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
             </div>
@@ -644,7 +674,7 @@ export function NewJobWizardPage({
               <button
                 type="button"
                 onClick={() => setStep(1)}
-                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm"
+                className="rounded-lg border border-slate-200 dark:border-white/[0.1] px-4 py-2 text-sm"
               >
                 Back
               </button>
@@ -663,7 +693,7 @@ export function NewJobWizardPage({
         {step === 3 && (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="font-semibold">Filters &amp; Correlation Rules</h2>
+              <h2 className="font-semibold text-sm">Filters &amp; Correlation Rules</h2>
               <button
                 type="button"
                 onClick={resetDefaults}
@@ -681,7 +711,7 @@ export function NewJobWizardPage({
                 <input
                   value={excludeExtensions}
                   onChange={(e) => setExcludeExtensions(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
               <div>
@@ -691,7 +721,7 @@ export function NewJobWizardPage({
                 <input
                   value={excludeHosts}
                   onChange={(e) => setExcludeHosts(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
               <div>
@@ -702,7 +732,7 @@ export function NewJobWizardPage({
                   type="number"
                   value={thinkGapMs}
                   onChange={(e) => setThinkGapMs(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
               <div>
@@ -713,7 +743,7 @@ export function NewJobWizardPage({
                   type="number"
                   value={minValLen}
                   onChange={(e) => setMinValLen(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
               <div>
@@ -727,7 +757,7 @@ export function NewJobWizardPage({
                   max="1"
                   value={alignThreshold}
                   onChange={(e) => setAlignThreshold(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm"
                 />
               </div>
             </div>
@@ -741,7 +771,7 @@ export function NewJobWizardPage({
                 value={excludeRegex}
                 onChange={(e) => setExcludeRegex(e.target.value)}
                 placeholder=".*favicon\.ico.*"
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 text-sm font-mono"
+                className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-3 py-2 text-sm font-mono"
               />
             </div>
 
@@ -758,14 +788,14 @@ export function NewJobWizardPage({
               <button
                 type="button"
                 onClick={() => setStep(2)}
-                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm"
+                className="rounded-lg border border-slate-200 dark:border-white/[0.1] px-4 py-2 text-sm"
               >
                 Back
               </button>
               <button
                 type="button"
                 onClick={handleStartPipeline}
-                className="inline-flex items-center gap-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium"
+                className="inline-flex items-center gap-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white px-5 py-2 text-sm font-medium shadow-sm"
               >
                 <Play className="h-4 w-4" /> Run Correlation Pipeline
               </button>
@@ -790,12 +820,12 @@ export function NewJobWizardPage({
                 return (
                   <div
                     key={st}
-                    className={`rounded-lg border p-3 text-center text-xs font-medium ${
+                    className={`rounded-xl border p-3 text-center text-xs font-medium ${
                       done
-                        ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300"
                         : active
                         ? "border-brand-500 bg-brand-50 text-brand-700 animate-pulse dark:bg-brand-900/30 dark:text-brand-200"
-                        : "border-slate-200 dark:border-slate-800 text-slate-500"
+                        : "border-slate-200 dark:border-white/[0.06] text-slate-500"
                     }`}
                   >
                     {st}
@@ -805,7 +835,7 @@ export function NewJobWizardPage({
             </div>
 
             {job.status === "failed" && (
-              <div className="rounded-lg border border-red-300 bg-red-50 dark:border-red-800 dark:bg-red-950/40 p-4 text-sm text-red-900 dark:text-red-100 whitespace-pre-wrap">
+              <div className="rounded-xl border border-red-300 bg-red-50 dark:border-red-800 dark:bg-red-950/40 p-4 text-sm text-red-900 dark:text-red-100 whitespace-pre-wrap">
                 {job.error_message}
               </div>
             )}
