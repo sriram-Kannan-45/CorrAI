@@ -13,6 +13,7 @@ htmlcov/
 # Frontend dependencies & build
 web/node_modules/
 web/dist/
+jmeter-plugin/target/
 
 # Local runtime data & uploaded JTL logs (privacy)
 data/

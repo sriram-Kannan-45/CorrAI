@@ -43,16 +43,16 @@ def test_standard_flow_source_finder_extractors_and_parameterize(tmp_path: Path)
     assert len(approved) == 2
 
     by_var = {c.var_name: c for c in approved}
-    assert "DC_csrfToken" in by_var
-    csrf_corr = by_var["DC_csrfToken"]
+    assert "dc_csrf_token" in by_var
+    csrf_corr = by_var["dc_csrf_token"]
     assert csrf_corr.extractor_type == ExtractorType.REGEX
     assert csrf_corr.source_request_index == 0
     assert csrf_corr.used_in_requests == [1]
     assert csrf_corr.validated is True
-    assert csrf_corr.default_value == "NOT_FOUND_DC_csrfToken"
+    assert csrf_corr.default_value == "NOT_FOUND_dc_csrf_token"
 
-    assert "DC_orderId" in by_var
-    order_corr = by_var["DC_orderId"]
+    assert "dc_order_id" in by_var
+    order_corr = by_var["dc_order_id"]
     assert order_corr.extractor_type == ExtractorType.JSON
     assert order_corr.expression == "$.orderId"
     assert order_corr.source_request_index == 2
@@ -62,13 +62,13 @@ def test_standard_flow_source_finder_extractors_and_parameterize(tmp_path: Path)
     # Parameterization
     params, final_r1, users_csv = parameterize_requests(correlated_r1, diffs, user_inputs)
     assert len(params) == 1
-    assert params[0].field == "DP_username"
-    assert "user=${DP_username}&csrf=${DC_csrfToken}" in final_r1[1].body
-    assert final_r1[3].path == "/api/order/${DC_orderId}"
+    assert params[0].field == "dp_username"
+    assert "user=${dp_username}&csrf=${dc_csrf_token}" in final_r1[1].body
+    assert final_r1[3].path == "/api/order/${dc_order_id}"
     assert "AB12" not in final_r1[1].body
     assert "501" not in final_r1[3].path
     assert "alice" not in final_r1[1].body
-    assert users_csv.strip().splitlines() == ["DP_username", "alice", "bob"]
+    assert users_csv.strip().splitlines() == ["dp_username", "alice", "bob"]
 
 
 def test_nearest_earlier_response_wins_multi_source(tmp_path: Path) -> None:
@@ -165,7 +165,7 @@ def test_url_encoded_and_header_source_detection() -> None:
     assert len(corrs) == 1
     assert corrs[0].scope_target == "headers"
     assert corrs[0].status == CorrelationStatus.APPROVED
-    assert updated[1].query_params == [("ticket", "${DC_ticket}")]
+    assert updated[1].query_params == [("ticket", "${dc_ticket}")]
 
     # Rejecting correlation leaves literal value intact when re-applying
     rejected = [corrs[0].model_copy(update={"status": CorrelationStatus.REJECTED})]

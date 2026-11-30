@@ -105,6 +105,14 @@ def _infer_method(sample: Sample) -> str:
     return "GET"
 
 
+def _strip_jmeter_sampler_footer(raw_body: str) -> str:
+    """Strip trailing `[no cookies]` / `Cookie Data:` blocks appended by JMeter `<samplerData>`."""
+    cleaned = re.split(r"\r?\n\s*(?:\[no cookies\]|Cookie Data:\s*\r?\n)", raw_body, maxsplit=1)[
+        0
+    ]
+    return cleaned.rstrip("\r\n")
+
+
 def _extract_body_and_type(
     sample: Sample, method: str, parsed_query: str, req_headers: dict[str, str]
 ) -> tuple[str, BodyType, list[tuple[str, str]]]:
@@ -112,18 +120,22 @@ def _extract_body_and_type(
     if method in {"GET", "HEAD", "OPTIONS"} and raw_body == parsed_query:
         raw_body = ""
     if not raw_body and method in {"POST", "PUT", "PATCH", "DELETE"} and sample.sampler_data:
-        marker = re.search(r"(?:POST|PUT|PATCH)\s+data:\s*\r?\n(.*)$", sample.sampler_data, re.S)
+        marker = re.search(
+            r"(?:POST|PUT|PATCH|DELETE)\s+data:\s*\r?\n(.*)$", sample.sampler_data, re.S
+        )
         if marker:
-            raw_body = marker.group(1)
+            raw_body = _strip_jmeter_sampler_footer(marker.group(1))
+    elif raw_body and ("\n[no cookies]" in raw_body or "\nCookie Data:" in raw_body):
+        raw_body = _strip_jmeter_sampler_footer(raw_body)
 
     if not raw_body:
         return "", BodyType.NONE, []
 
     req_ct = _extract_content_type(req_headers)
-    stripped = raw_body.lstrip()
+    stripped = raw_body.strip()
 
     if "application/json" in req_ct or req_ct.endswith("+json"):
-        return raw_body, BodyType.JSON, []
+        return stripped, BodyType.JSON, []
     if "application/x-www-form-urlencoded" in req_ct:
         return raw_body, BodyType.FORM_URLENCODED, parse_qsl(raw_body, keep_blank_values=True)
     if "multipart/form-data" in req_ct:
@@ -131,11 +143,11 @@ def _extract_body_and_type(
     if "xml" in req_ct:
         return raw_body, BodyType.XML, []
 
-    # Heuristic fallback when Content-Type is omitted
+    # Heuristic fallback when Content-Type is omitted or text/plain
     if stripped.startswith(("{", "[")):
         try:
             json.loads(stripped)
-            return raw_body, BodyType.JSON, []
+            return stripped, BodyType.JSON, []
         except json.JSONDecodeError:
             pass
     if stripped.startswith("<"):
@@ -250,9 +262,47 @@ def _build_single_request(
     )
 
 
-def rebuild_requests(samples: list[Sample], run_id: int = 1) -> list[Request]:
-    """Rebuild normalized HTTP requests from top-level JTL samples.
+def _infer_url(sample: Sample) -> str:
+    """Resolve sample URL from `<java.net.URL>`, `<samplerData>`, or `Host` + label path."""
+    raw = sample.url.strip()
+    if raw:
+        return raw
+    first_line = (
+        sample.sampler_data.strip().splitlines()[0].strip()
+        if sample.sampler_data.strip()
+        else ""
+    )
+    parts = first_line.split()
+    if len(parts) >= 2 and parts[1].startswith(("http://", "https://")):
+        return parts[1]
+    if sample.label.startswith("/"):
+        headers = parse_raw_headers(sample.request_header_raw)
+        host_hdr = _get_header_ci(headers, "Host") or sample.hostname
+        if host_hdr:
+            scheme = "https" if host_hdr.endswith(":443") else "http"
+            return f"{scheme}://{host_hdr}{sample.label}"
+    return ""
 
+
+def _flatten_http_samples(samples: list[Sample]) -> list[Sample]:
+    """Unwrap parent `<sample>` containers (e.g. Transaction Controllers) into HTTP samples."""
+    out: list[Sample] = []
+    for sample in samples:
+        url = _infer_url(sample)
+        if url:
+            if sample.url.strip() == url:
+                out.append(sample)
+            else:
+                out.append(sample.model_copy(update={"url": url}))
+        elif sample.subresults:
+            out.extend(_flatten_http_samples(sample.subresults))
+    return out
+
+
+def rebuild_requests(samples: list[Sample], run_id: int = 1) -> list[Request]:
+    """Rebuild normalized HTTP/HTTPS requests from JTL samples.
+
+    - Unwraps parent Transaction Controller `<sample>` containers whose children hold URLs.
     - Drops embedded-resource sub-results.
     - Collapses redirect chains (both nested subresult hops and consecutive
       top-level 3xx->GET hops) into the initial request so JMeter Follow Redirects
@@ -260,12 +310,13 @@ def rebuild_requests(samples: list[Sample], run_id: int = 1) -> list[Request]:
     - Computes think time as `max(0, this.ts - (prev.ts + prev.t))`.
     - Strips JMeter-managed headers (`Cookie`, `Content-Length`, `Host`, `Connection`).
     """
+    flat_samples = _flatten_http_samples(samples)
     requests: list[Request] = []
     i = 0
     prev_end_ts: int | None = None
 
-    while i < len(samples):
-        sample = samples[i]
+    while i < len(flat_samples):
+        sample = flat_samples[i]
         # Skip non-HTTP recorder artifacts (e.g. JMeter CONNECT <sample> entries with no URL)
         if not sample.url.strip():
             i += 1
@@ -281,12 +332,12 @@ def rebuild_requests(samples: list[Sample], run_id: int = 1) -> list[Request]:
             last_hop: Sample = non_static_subs[-1] if non_static_subs else sample
             redirect_count = len(redirect_subs) + (1 if sample.rc in REDIRECT_STATUS_CODES else 0)
 
-            while chain_end_idx + 1 < len(samples):
+            while chain_end_idx + 1 < len(flat_samples):
                 cur_resp_h = parse_raw_headers(last_hop.response_header_raw)
                 location = _get_header_ci(cur_resp_h, "Location")
                 if not location or last_hop.rc not in REDIRECT_STATUS_CODES:
                     break
-                nxt = samples[chain_end_idx + 1]
+                nxt = flat_samples[chain_end_idx + 1]
                 expected_url = urljoin(last_hop.url or sample.url, location)
                 if _infer_method(nxt) == "GET" and nxt.url == expected_url:
                     chain_end_idx += 1
@@ -304,7 +355,7 @@ def rebuild_requests(samples: list[Sample], run_id: int = 1) -> list[Request]:
                 redirect_count=max(1, redirect_count),
             )
             requests.append(req)
-            tail_sample = samples[chain_end_idx]
+            tail_sample = flat_samples[chain_end_idx]
             prev_end_ts = tail_sample.ts + tail_sample.t
             i = chain_end_idx + 1
             continue
@@ -369,8 +420,24 @@ def extract_common_defaults(
     hosts = {r.host for r in updated}
     ports = {r.port for r in updated}
 
-    default_proto = next(iter(protos)) if len(protos) == 1 else None
-    default_host = next(iter(hosts)) if len(hosts) == 1 else None
-    default_port = next(iter(ports)) if len(ports) == 1 else None
+    if len(hosts) == 1 and len(protos) == 1 and len(ports) == 1:
+        default_proto = next(iter(protos))
+        default_host = next(iter(hosts))
+        default_port = next(iter(ports))
+    else:
+        # Select the dominant (protocol, host, port) tuple so secondary third-party/API
+        # endpoints do not prevent dp_protocol/dp_host/dp_port defaults from being populated.
+        counts: dict[tuple[str, str, int | None], int] = {}
+        for r in updated:
+            if not r.host:
+                continue
+            host_key = (r.protocol, r.host, r.port)
+            counts[host_key] = counts.get(host_key, 0) + 1
+        if counts:
+            default_proto, default_host, default_port = max(counts, key=lambda k: counts[k])
+        else:
+            default_proto = next(iter(protos)) if len(protos) == 1 else None
+            default_host = next(iter(hosts)) if len(hosts) == 1 else None
+            default_port = next(iter(ports)) if len(ports) == 1 else None
 
     return common_headers, default_proto, default_host, default_port, updated

@@ -50,15 +50,82 @@ class JobConfigPayload(BaseModel):
     transaction_names: list[str] = Field(default_factory=list)
     user_inputs: list[UserInputRow] = Field(default_factory=list)
     param_mode: str | None = None  # csv | udv
+    include_hosts: list[str] | None = None
     exclude_hosts: list[str] | None = None
     exclude_extensions: list[str] | None = None
+    exclude_methods: list[str] | None = None
     exclude_url_regex: list[str] | None = None
     exclude_content_types: list[str] | None = None
     think_time_gap_ms: int | None = None
     min_value_length: int | None = None
     alignment_min_confidence: float | None = None
     mask_sensitive: bool | None = None
+    detect_same_value_tokens: bool | None = None
+    detect_same_value_dates: bool | None = None
     restored_run1_indices: list[int] = Field(default_factory=list)
+
+
+class FilterPreviewPayload(BaseModel):
+    app_host: str | None = None
+    include_hosts: list[str] | None = None
+    exclude_hosts: list[str] | None = None
+    exclude_extensions: list[str] | None = None
+    exclude_methods: list[str] | None = None
+    exclude_url_regex: list[str] | None = None
+    exclude_content_types: list[str] | None = None
+    alignment_min_confidence: float | None = None
+    restored_run1_indices: list[int] | None = None
+
+
+class HostFilterSummaryOut(BaseModel):
+    host: str
+    protocol: str
+    port: int | None = None
+    run1_total: int = 0
+    run2_total: int = 0
+    kept_count: int = 0
+    filtered_count: int = 0
+    methods: list[str] = Field(default_factory=list)
+    sample_paths: list[str] = Field(default_factory=list)
+    status: str = "kept"
+
+
+class KeptPreviewItemOut(BaseModel):
+    index: int
+    method: str
+    host: str
+    port: int | None = None
+    protocol: str
+    path: str
+    url: str
+    content_type: str = ""
+    status_code: str = ""
+
+
+class FilteredPreviewItemOut(BaseModel):
+    index: int
+    method: str
+    host: str
+    path: str
+    url: str
+    rule: str
+    reason: str
+    content_type: str = ""
+
+
+class FilterPreviewResponse(BaseModel):
+    total_run1: int = 0
+    kept_run1: int = 0
+    filtered_run1: int = 0
+    total_run2: int = 0
+    kept_run2: int = 0
+    filtered_run2: int = 0
+    alignment_passed: bool = False
+    alignment_confidence: float = 0.0
+    alignment_message: str = ""
+    hosts: list[HostFilterSummaryOut] = Field(default_factory=list)
+    kept_preview: list[KeptPreviewItemOut] = Field(default_factory=list)
+    filtered_preview: list[FilteredPreviewItemOut] = Field(default_factory=list)
 
 
 class ParametersUpdatePayload(BaseModel):
@@ -95,6 +162,8 @@ class CorrelationOut(BaseModel):
     expression: str
     extractor_type: str
     match_number: int
+    match_count_run1: int | None = None
+    match_count_run2: int | None = None
     scope_target: str
     confidence: float
     validated: bool

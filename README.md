@@ -94,13 +94,13 @@ out/
 
 ## 4. Naming & Parameterization Conventions
 
-- **Thread Group:** `STR01` with threads=`${str_01_thread}`, loops=`${str_01_iteration}`, ramp-up=`${dp_rampup}` (each initialized to `1` in `TestPlan` User Defined Variables).
+- **Thread Group:** `SCR01` with threads=`${scr_01_thread}`, loops=`${scr_01_iteration}`, ramp-up=`${dp_rampup}` (each initialized to `1` in `TestPlan` User Defined Variables), plus `dp_filepath=${__BeanShell(import org.apache.jmeter.services.FileServer; FileServer.getFileServer().getBaseDir();)}`.
 - **Transaction Controllers:** `T01_<Action>`, `T02_<Action>` (`Generate parent sample` enabled).
-- **Samplers:** `T01_01_<METHOD>_<path>`.
-- **Correlation Variables (`DC_`):** `${DC_csrfToken}`, `${DC_orderId}`, etc. (extractors named `EX_DC_<var>`).
-- **Parameterization Variables (`DP_`):** `${DP_username}`, `${DP_password}`, etc.
-  - **CSV Mode (`csv`, default):** `DP_*` values live strictly in `enhanced script/data/users.csv` via `CSVDataSet` (`filename="data/users.csv"`), **not** in `TestPlan` User Defined Variables.
-  - **UDV Mode (`udv`):** `DP_*` values live strictly in `TestPlan` User Defined Variables; `CSVDataSet` and `users.csv` are omitted.
+- **Samplers:** `SCR01_T01_R01_<path>` (for example, `SCR01_T01_R01_api/demo`).
+- **Correlation Variables (`dc_`):** `${dc_csrf_token}`, `${dc_order_id}`, etc. (all lowercase snake_case; extractors named `EX_dc_<var>`).
+- **Parameterization Variables (`dp_`):** `${dp_username}`, `${dp_password}`, etc. (all lowercase snake_case).
+  - **CSV Mode (`csv`, default):** `dp_*` values live strictly in `enhanced script/data/users.csv` (or the configured CSV path) via `CSVDataSet` (`filename="${dp_filepath}/data/users.csv"`), **not** in `TestPlan` User Defined Variables.
+  - **UDV Mode (`udv`):** `dp_*` values live strictly in `TestPlan` User Defined Variables; `CSVDataSet` and `users.csv` are omitted.
 
 ---
 

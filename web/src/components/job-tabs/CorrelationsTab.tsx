@@ -97,7 +97,7 @@ export const CorrelationsTab = memo(function CorrelationsTab({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs text-slate-500 dark:text-slate-400">
-          Create, edit, approve, reject, or delete dynamic correlations (<code>DC_*</code>).
+          Create, edit, approve, reject, or delete dynamic correlations (<code>dc_*</code>).
         </div>
         <button
           type="button"
@@ -130,13 +130,13 @@ export const CorrelationsTab = memo(function CorrelationsTab({
         >
           <div>
             <label className="block text-xs font-medium text-slate-500 mb-1">
-              Variable Name (DC_*)
+              Variable Name (dc_*)
             </label>
             <input
               required
               value={newVar}
               onChange={(e) => setNewVar(e.target.value)}
-              placeholder="DC_authToken"
+              placeholder="dc_auth_token"
               className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-transparent px-2.5 py-1.5 text-xs font-mono"
             />
           </div>
@@ -224,7 +224,10 @@ export const CorrelationsTab = memo(function CorrelationsTab({
       <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#111827] overflow-hidden shadow-card">
         <TableToolbar
           search={search}
-          onSearchChange={setSearch}
+          onSearchChange={(val) => {
+            setSearch(val);
+            setPage(1);
+          }}
           placeholder="Filter correlations by variable, path, or status..."
           totalCount={correlations.length}
           filteredCount={filtered.length}
@@ -281,6 +284,16 @@ export const CorrelationsTab = memo(function CorrelationsTab({
                       <span>
                         {c.extractor_type ? `${c.extractor_type}: ` : ""}
                         {c.expression || c.suggested_function || "-"}
+                        {c.extractor_type && c.match_count_run1 != null && (
+                          <span className="ml-1.5 text-[10px] font-sans text-slate-500">
+                            (Match #{c.match_number}, Count: {c.match_count_run1}
+                            {c.match_count_run2 != null &&
+                            c.match_count_run2 !== c.match_count_run1
+                              ? `/${c.match_count_run2}`
+                              : ""}
+                            )
+                          </span>
+                        )}
                       </span>
                     )}
                   </td>

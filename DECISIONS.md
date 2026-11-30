@@ -50,13 +50,13 @@ This document records design choices made during the implementation of Correlate
 ## Output Structure, Naming, and Parameterization Separation
 
 11. **Mutually exclusive parameterization (`csv` vs `udv`)**
-    - `csv` mode stores user-input `DP_*` variables exclusively in `enhanced script/data/users.csv` via `CSVDataSet` (`data/users.csv`), keeping them out of `TestPlan.user_defined_variables`.
-    - `udv` mode stores user-input `DP_*` variables exclusively in `TestPlan.user_defined_variables` and omits `CSVDataSet` and `data/users.csv`.
+    - `csv` mode stores user-input `dp_*` variables exclusively in `enhanced script/data/users.csv` (or the configured `csv_filename`) via `CSVDataSet` (`${dp_filepath}/data/users.csv`), keeping them out of `TestPlan.user_defined_variables`.
+    - `udv` mode stores user-input `dp_*` variables exclusively in `TestPlan.user_defined_variables` and omits `CSVDataSet` and the CSV data file.
 
 12. **Variable & Element Naming Conventions**
-    - Correlation variables carry the `DC_` prefix (`DC_csrfToken`, `DC_orderId`), and parameterization variables carry the `DP_` prefix (`DP_username`, `DP_password`).
-    - Thread Group is named `STR01` and parameterizes threads, loops, and ramp-up via `${str_01_thread}`, `${str_01_iteration}`, and `${dp_rampup}` (defaulted to `1` in `TestPlan.user_defined_variables`).
-    - Transaction Controllers use `T{nn}_{Action}` (`T01_Login`, `T02_ApiOrder`).
+    - Correlation variables carry the lowercase snake_case `dc_` prefix (`dc_csrf_token`, `dc_order_id`), and parameterization variables carry the lowercase snake_case `dp_` prefix (`dp_username`, `dp_password`).
+    - Thread Group is named `SCR01` and parameterizes threads, loops, and ramp-up via `${scr_01_thread}`, `${scr_01_iteration}`, and `${dp_rampup}` (defaulted to `1` in `TestPlan.user_defined_variables`), alongside `dp_filepath` (`${__BeanShell(import org.apache.jmeter.services.FileServer; FileServer.getFileServer().getBaseDir();)}`).
+    - Transaction Controllers use `T{nn}_{Action}` (`T01_Login`, `T02_ApiOrder`), and HTTP Samplers use `{tg}_T{nn}_R{seq}_{path}` (`SCR01_T01_R01_api/demo`).
 
 13. **Structured Output Layout (`enhanced script/` and `log/`)**
     - `write_pipeline_outputs` and `bundle.zip` organize outputs into `enhanced script/final.jmx`, `enhanced script/data/users.csv` (in `csv` mode), `log/run1.xml`, `log/run2.xml`, `report.html`, and `report.csv`.

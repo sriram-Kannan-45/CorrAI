@@ -35,6 +35,8 @@ from api.schemas import (
     CorrelationPatch,
     DefaultSettingsPayload,
     FilteredItemOut,
+    FilterPreviewPayload,
+    FilterPreviewResponse,
     JobConfigPayload,
     JobListItem,
     JobResponse,
@@ -52,11 +54,12 @@ from api.schemas import (
 from api.worker import JobWorker, _config_from_job_json, persist_pipeline_outputs
 from correlateiq.align import align_runs
 from correlateiq.config import CorrelateConfig, load_config
-from correlateiq.diff import diff_aligned_pairs
+from correlateiq.diff import collect_static_input_candidates, diff_aligned_pairs
 from correlateiq.extractors import (
+    count_extractor_matches,
     is_sensitive_field,
     mask_value,
-    to_camel_var_name,
+    to_snake_var_name,
     validate_correlation_edit,
 )
 from correlateiq.filters import filter_requests
@@ -75,8 +78,12 @@ from correlateiq.model import (
     UserInputRow,
     ValueLocation,
 )
-from correlateiq.parameterize import parse_inputs_csv_text
-from correlateiq.pipeline import regenerate_artifacts
+from correlateiq.parameterize import parse_inputs_csv_text, to_param_var_name
+from correlateiq.pipeline import (
+    _apply_restored_and_reindex,
+    inspect_filters_for_runs,
+    regenerate_artifacts,
+)
 from correlateiq.rebuild import rebuild_requests
 from correlateiq.source_finder import find_sources
 
@@ -84,6 +91,16 @@ from correlateiq.source_finder import find_sources
 def _get_effective_config(data_dir: Path) -> CorrelateConfig:
     override_yaml = data_dir / "config.override.yaml"
     return load_config(override_yaml if override_yaml.exists() else None)
+
+
+def _load_job_config(
+    job: Job, data_dir: Path
+) -> tuple[CorrelateConfig, list[UserInputRow], set[int]]:
+    override_yaml = data_dir / "config.override.yaml"
+    return _config_from_job_json(
+        job.config_json,
+        base_yaml=override_yaml if override_yaml.exists() else None,
+    )
 
 
 def _save_upload_limited(upload: UploadFile, dest: Path, max_mb: int) -> int:
@@ -291,7 +308,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def create_job(
         project_id: str,
         run1: Annotated[UploadFile, File(...)],
-        run2: Annotated[UploadFile, File(...)],
+        run2: Annotated[UploadFile | None, File()] = None,
         inputs: Annotated[UploadFile | None, File()] = None,
         recorded_jmx: Annotated[UploadFile | None, File()] = None,
     ) -> JobResponse:
@@ -306,7 +323,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             run1_dest = job_dir / "run1.xml"
             run2_dest = job_dir / "run2.xml"
             _save_upload_limited(run1, run1_dest, cfg.storage.max_upload_mb)
-            _save_upload_limited(run2, run2_dest, cfg.storage.max_upload_mb)
+            single_run = run2 is None or not run2.filename
+            if single_run:
+                shutil.copy2(run1_dest, run2_dest)
+            else:
+                assert run2 is not None
+                _save_upload_limited(run2, run2_dest, cfg.storage.max_upload_mb)
 
             user_inputs_list: list[dict[str, str]] = []
             if inputs is not None and inputs.filename:
@@ -381,6 +403,81 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             session.refresh(job)
             return _build_job_response(session, job, root_dir)
 
+    def _to_correlation_out(
+        rec: CorrelationRecord,
+        cfg: CorrelateConfig,
+        match_counts: dict[str, tuple[int | None, int | None]],
+    ) -> CorrelationOut:
+        s1, is_sens = _mask_display(rec.sample_run1, rec.var_name, cfg)
+        s2, _ = _mask_display(rec.sample_run2, rec.var_name, cfg)
+        snip = _mask_snippet(
+            rec.context_snippet, rec.sample_run1, rec.sample_run2, rec.var_name, cfg
+        )
+        mc1, mc2 = match_counts.get(rec.corr_key, (None, None))
+        return CorrelationOut(
+            id=rec.id,
+            corr_key=rec.corr_key,
+            var_name=rec.var_name,
+            correlation_type=rec.correlation_type,
+            source_request=rec.source_request,
+            source_request_index=rec.source_request_index,
+            expression=rec.expression,
+            extractor_type=rec.extractor_type,
+            match_number=rec.match_number,
+            match_count_run1=mc1,
+            match_count_run2=mc2,
+            scope_target=rec.scope_target,
+            confidence=rec.confidence,
+            validated=rec.validated,
+            status=rec.status,
+            reason=rec.reason,
+            sample_run1=s1,
+            sample_run2=s2,
+            used_in_requests=json.loads(rec.used_in_json),
+            context_snippet=snip,
+            suggested_function=rec.suggested_function,
+            is_sensitive=is_sens,
+        )
+
+    def _match_counts_for_job(job_dir: Path) -> dict[str, tuple[int | None, int | None]]:
+        res = _load_result_json(job_dir)
+        if res is None:
+            return {}
+        return {
+            c.id: (c.match_count_run1, c.match_count_run2)
+            for c in res.correlations
+        }
+
+    @app.post("/api/jobs/{job_id}/filters/preview", response_model=FilterPreviewResponse)
+    def preview_job_filters(
+        job_id: str, payload: FilterPreviewPayload
+    ) -> FilterPreviewResponse:
+        with Session(engine) as session:
+            job = session.get(Job, job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            if job.mode != ReadinessMode.FULL.value:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot preview filters: JTL readiness check did not pass FULL mode.",
+                )
+            job_dir = root_dir / job.project_id / job.id
+            existing = json.loads(job.config_json) if job.config_json else {}
+            merged = {**existing, **payload.model_dump(exclude_unset=True, exclude_none=True)}
+            settings_yaml = root_dir / "config.override.yaml"
+            cfg, _, restored = _config_from_job_json(
+                json.dumps(merged),
+                base_yaml=settings_yaml if settings_yaml.exists() else None,
+            )
+            r2_path = job_dir / "run2.xml"
+            preview = inspect_filters_for_runs(
+                job_dir / "run1.xml",
+                r2_path if r2_path.exists() else None,
+                config=cfg,
+                restored_run1_indices=restored or None,
+            )
+            return FilterPreviewResponse(**preview)
+
     @app.post("/api/jobs/{job_id}/run", response_model=JobResponse)
     def run_job(job_id: str) -> JobResponse:
         with Session(engine) as session:
@@ -407,49 +504,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             job = session.get(Job, job_id)
             if job is None:
                 raise HTTPException(status_code=404, detail="Job not found.")
-            cfg, _, _ = _config_from_job_json(
-                job.config_json,
-                base_yaml=(
-                    root_dir / "config.override.yaml"
-                    if (root_dir / "config.override.yaml").exists()
-                    else None
-                ),
-            )
+            cfg, _, _ = _load_job_config(job, root_dir)
+            match_counts = _match_counts_for_job(root_dir / job.project_id / job.id)
             rows = session.exec(
                 select(CorrelationRecord).where(CorrelationRecord.job_id == job_id)
             ).all()
-            out: list[CorrelationOut] = []
-            for r in rows:
-                s1, is_sens = _mask_display(r.sample_run1, r.var_name, cfg)
-                s2, _ = _mask_display(r.sample_run2, r.var_name, cfg)
-                snip = _mask_snippet(
-                    r.context_snippet, r.sample_run1, r.sample_run2, r.var_name, cfg
-                )
-                out.append(
-                    CorrelationOut(
-                        id=r.id,
-                        corr_key=r.corr_key,
-                        var_name=r.var_name,
-                        correlation_type=r.correlation_type,
-                        source_request=r.source_request,
-                        source_request_index=r.source_request_index,
-                        expression=r.expression,
-                        extractor_type=r.extractor_type,
-                        match_number=r.match_number,
-                        scope_target=r.scope_target,
-                        confidence=r.confidence,
-                        validated=r.validated,
-                        status=r.status,
-                        reason=r.reason,
-                        sample_run1=s1,
-                        sample_run2=s2,
-                        used_in_requests=json.loads(r.used_in_json),
-                        context_snippet=snip,
-                        suggested_function=r.suggested_function,
-                        is_sensitive=is_sens,
-                    )
-                )
-            return out
+            return [_to_correlation_out(r, cfg, match_counts) for r in rows]
 
     @app.patch("/api/jobs/{job_id}/correlations/{cid}", response_model=CorrelationOut)
     def patch_correlation(
@@ -478,8 +538,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             corr = result.correlations[target_idx]
             updates: dict[str, Any] = {}
             if payload.var_name is not None and payload.var_name.strip():
-                updates["var_name"] = payload.var_name.strip()
-                updates["default_value"] = f"NOT_FOUND_{payload.var_name.strip()}"
+                norm_var = to_snake_var_name(payload.var_name, prefix="dc_")
+                updates["var_name"] = norm_var
+                updates["default_value"] = f"NOT_FOUND_{norm_var}"
             if payload.expression is not None:
                 updates["expression"] = payload.expression
             if payload.match_number is not None:
@@ -517,34 +578,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             session.commit()
             session.refresh(rec)
 
-            cfg, _, _ = _config_from_job_json(job.config_json)
-            s1, is_sens = _mask_display(rec.sample_run1, rec.var_name, cfg)
-            s2, _ = _mask_display(rec.sample_run2, rec.var_name, cfg)
-            snip = _mask_snippet(
-                rec.context_snippet, rec.sample_run1, rec.sample_run2, rec.var_name, cfg
-            )
-            return CorrelationOut(
-                id=rec.id,
-                corr_key=rec.corr_key,
-                var_name=rec.var_name,
-                correlation_type=rec.correlation_type,
-                source_request=rec.source_request,
-                source_request_index=rec.source_request_index,
-                expression=rec.expression,
-                extractor_type=rec.extractor_type,
-                match_number=rec.match_number,
-                scope_target=rec.scope_target,
-                confidence=rec.confidence,
-                validated=rec.validated,
-                status=rec.status,
-                reason=rec.reason,
-                sample_run1=s1,
-                sample_run2=s2,
-                used_in_requests=json.loads(rec.used_in_json),
-                context_snippet=snip,
-                suggested_function=rec.suggested_function,
-                is_sensitive=is_sens,
-            )
+            cfg, _, _ = _load_job_config(job, root_dir)
+            match_counts = {
+                updated_corr.id: (updated_corr.match_count_run1, updated_corr.match_count_run2)
+            }
+            return _to_correlation_out(rec, cfg, match_counts)
 
     @app.post("/api/jobs/{job_id}/correlations", response_model=CorrelationOut, status_code=201)
     def create_correlation(job_id: str, payload: CorrelationCreate) -> CorrelationOut:
@@ -583,11 +621,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raw_var = payload.var_name.strip()
             if not raw_var:
                 raise HTTPException(status_code=422, detail="Variable name cannot be empty.")
-            var_name = (
-                raw_var
-                if raw_var.startswith("DC_")
-                else to_camel_var_name(raw_var, prefix="DC_")
-            )
+            var_name = to_snake_var_name(raw_var, prefix="dc_")
 
             used_in = list(payload.used_in_requests)
             if not used_in and payload.sample_run1:
@@ -608,6 +642,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     if needle in blob:
                         used_in.append(req.index)
 
+            src_r2 = (
+                result.run2_kept[src_req.index]
+                if src_req.index < len(result.run2_kept)
+                else None
+            )
+            mc1, mc2 = count_extractor_matches(
+                extractor_type=ext_type,
+                expression=payload.expression,
+                scope_target=payload.scope_target,
+                source_req1=src_req,
+                source_req2=src_r2,
+            )
             corr_id = f"corr_manual_{uuid4().hex[:8]}"
             new_corr = Correlation(
                 id=corr_id,
@@ -618,6 +664,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 extractor_type=ext_type,
                 expression=payload.expression,
                 match_number=payload.match_number,
+                match_count_run1=mc1,
+                match_count_run2=mc2,
                 default_value=f"NOT_FOUND_{var_name}",
                 scope_target=payload.scope_target,
                 confidence=1.0,
@@ -643,7 +691,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     )
 
             result.correlations.append(new_corr)
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             session.refresh(job)
@@ -654,33 +702,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 raise HTTPException(
                     status_code=500, detail="Failed to persist created correlation."
                 )
-            s1, is_sens = _mask_display(rec.sample_run1, rec.var_name, cfg)
-            s2, _ = _mask_display(rec.sample_run2, rec.var_name, cfg)
-            snip = _mask_snippet(
-                rec.context_snippet, rec.sample_run1, rec.sample_run2, rec.var_name, cfg
-            )
-            return CorrelationOut(
-                id=rec.id,
-                corr_key=rec.corr_key,
-                var_name=rec.var_name,
-                correlation_type=rec.correlation_type,
-                source_request=rec.source_request,
-                source_request_index=rec.source_request_index,
-                expression=rec.expression,
-                extractor_type=rec.extractor_type,
-                match_number=rec.match_number,
-                scope_target=rec.scope_target,
-                confidence=rec.confidence,
-                validated=rec.validated,
-                status=rec.status,
-                reason=rec.reason,
-                sample_run1=s1,
-                sample_run2=s2,
-                used_in_requests=json.loads(rec.used_in_json),
-                context_snippet=snip,
-                suggested_function=rec.suggested_function,
-                is_sensitive=is_sens,
-            )
+            match_counts = {
+                new_corr.id: (new_corr.match_count_run1, new_corr.match_count_run2)
+            }
+            return _to_correlation_out(rec, cfg, match_counts)
 
     @app.delete("/api/jobs/{job_id}/correlations/{cid}", status_code=204)
     def delete_correlation(job_id: str, cid: str) -> PlainTextResponse:
@@ -701,7 +726,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if len(result.correlations) == before_len:
                 raise HTTPException(status_code=404, detail="Correlation missing in result.")
 
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
         return PlainTextResponse("", status_code=204)
@@ -717,7 +742,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if result is None:
                 raise HTTPException(status_code=400, detail="Job has no pipeline result yet.")
 
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             job.status = "done"
@@ -740,20 +765,39 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if result is not None:
                 return _extract_suggested_inputs_from_result(result)
 
-            cfg, existing_inputs, _ = _config_from_job_json(job.config_json)
+            settings_yaml = root_dir / "config.override.yaml"
+            cfg, existing_inputs, restored = _config_from_job_json(
+                job.config_json,
+                base_yaml=settings_yaml if settings_yaml.exists() else None,
+            )
             r1 = rebuild_requests(parse_jtl(job_dir / "run1.xml"), 1)
-            r2 = rebuild_requests(parse_jtl(job_dir / "run2.xml"), 2)
-            k1, _ = filter_requests(r1, cfg.filters)
-            k2, _ = filter_requests(r2, cfg.filters)
+            r2_path = job_dir / "run2.xml"
+            r2 = rebuild_requests(parse_jtl(r2_path), 2) if r2_path.exists() else r1
+            k1_pre, f1 = filter_requests(r1, cfg.filters, recompute_think_times=False)
+            k2_pre, f2 = filter_requests(r2, cfg.filters, recompute_think_times=False)
+            k1, _, k2, _ = _apply_restored_and_reindex(
+                r1, r2, k1_pre, f1, k2_pre, f2, restored or None
+            )
             al = align_runs(k1, k2, cfg.alignment)
             if not al.passed:
                 return []
             raw_diffs = diff_aligned_pairs(
                 al.pairs, cfg.diff, existing_inputs, apply_short_filter=False
             )
-            diffs, _ = find_sources(raw_diffs, al.pairs, cfg.diff)
+            diffs, _ = find_sources(
+                raw_diffs,
+                al.pairs,
+                cfg.diff,
+                allowed_encodings=cfg.correlation.check_encodings,
+                corr_settings=cfg.correlation,
+            )
             req_by_idx = {req.index: req for req in k1}
-            return _diffs_to_input_suggestions(diffs, req_by_idx)
+            return _diffs_to_input_suggestions(
+                diffs,
+                req_by_idx,
+                aligned_pairs=al.pairs,
+                existing_inputs=existing_inputs,
+            )
 
     @app.put("/api/jobs/{job_id}/parameters", response_model=JobResponse)
     def update_job_parameters(
@@ -778,7 +822,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             result = _load_result_json(job_dir)
             if result is not None:
                 result.metadata["user_inputs"] = cleaned_inputs
-                cfg, _, _ = _config_from_job_json(job.config_json)
+                cfg, _, _ = _load_job_config(job, root_dir)
                 new_result = regenerate_artifacts(result, config=cfg)
                 persist_pipeline_outputs(session, job, job_dir, new_result)
             else:
@@ -811,13 +855,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
             cfg_dict = json.loads(job.config_json) if job.config_json else {}
             existing_inputs = list(cfg_dict.get("user_inputs", []))
+            param_field = to_param_var_name(rec.var_name)
             if not any(
-                u.get("field") == rec.var_name and u.get("run1_value") == rec.sample_run1
+                u.get("field") in {rec.var_name, param_field}
+                and u.get("run1_value") == rec.sample_run1
                 for u in existing_inputs
             ):
                 existing_inputs.append(
                     UserInputRow(
-                        field=rec.var_name,
+                        field=param_field,
                         run1_value=rec.sample_run1,
                         run2_value=rec.sample_run2,
                         where_used=where,
@@ -827,7 +873,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             job.config_json = json.dumps(cfg_dict)
             result.metadata["user_inputs"] = existing_inputs
 
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             session.refresh(job)
@@ -876,7 +922,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 raise HTTPException(status_code=422, detail=msg)
 
             result.transactions = updated_txs
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             session.refresh(job)
@@ -903,7 +949,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 sampler_names={},
             )
             result.transactions.append(new_tx)
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             session.refresh(job)
@@ -931,7 +977,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if not found:
                 raise HTTPException(status_code=404, detail="Transaction not found.")
 
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             session.refresh(job)
@@ -977,7 +1023,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 )
 
             result.transactions = remaining
-            cfg, _, _ = _config_from_job_json(job.config_json)
+            cfg, _, _ = _load_job_config(job, root_dir)
             new_result = regenerate_artifacts(result, config=cfg)
             persist_pipeline_outputs(session, job, job_dir, new_result)
             session.refresh(job)
@@ -1001,9 +1047,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "report.csv": "text/csv",
                 "bundle.zip": "application/zip",
             }
+            dl_name = Path(art.path).name if filename == "users.csv" else filename
             return FileResponse(
                 path=art.path,
-                filename=filename,
+                filename=dl_name,
                 media_type=media_types[filename],
             )
 
@@ -1029,6 +1076,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             return DefaultSettingsPayload(yaml_text=override_yaml.read_text(encoding="utf-8"))
         default_yaml = Path(__file__).resolve().parent.parent / "config.default.yaml"
         return DefaultSettingsPayload(yaml_text=default_yaml.read_text(encoding="utf-8"))
+
+    @app.get("/api/settings/parsed")
+    def get_parsed_settings() -> dict[str, Any]:
+        return _get_effective_config(root_dir).model_dump()
 
     @app.put("/api/settings/default", response_model=DefaultSettingsPayload)
     def update_default_settings(payload: DefaultSettingsPayload) -> DefaultSettingsPayload:
@@ -1085,10 +1136,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 def _diffs_to_input_suggestions(
     diffs: list[Any],
     req_by_idx: dict[int, Any],
+    *,
+    aligned_pairs: list[Any] | None = None,
+    existing_inputs: list[UserInputRow] | None = None,
 ) -> list[UserInputRow]:
-    """Extract likely form/query/path user input candidates from un-sourced diffs."""
+    """Extract likely JSON/form/query/path user input candidates (including static login fields)."""
     suggestions: list[UserInputRow] = []
     seen: set[tuple[str, str, str]] = set()
+    existing_keys = {
+        (u.field.strip().lower(), u.run1_value) for u in (existing_inputs or [])
+    }
     for d in diffs:
         if d.ignore_reason == "Value is in ignore_values list":
             continue
@@ -1106,6 +1163,8 @@ def _diffs_to_input_suggestions(
             continue
         if max(len(d.run1_value), len(d.run2_value)) < 2:
             continue
+        if (d.field_name.strip().lower(), d.run1_value) in existing_keys:
+            continue
         key = (d.field_name, d.run1_value, d.run2_value)
         if key in seen:
             continue
@@ -1120,14 +1179,26 @@ def _diffs_to_input_suggestions(
                 where_used=where,
             )
         )
+
+    if aligned_pairs:
+        for cand in collect_static_input_candidates(aligned_pairs, existing_inputs):
+            key = (cand.field, cand.run1_value, cand.run2_value)
+            if key not in seen:
+                seen.add(key)
+                suggestions.append(cand)
     return suggestions
 
 
 def _extract_suggested_inputs_from_result(result: PipelineResult) -> list[UserInputRow]:
     req_by_idx = {r.index: r for r in result.run1_kept}
+    existing_inputs = [
+        UserInputRow.model_validate(u) for u in result.metadata.get("user_inputs", [])
+    ]
     return _diffs_to_input_suggestions(
         [d for d in result.diffs if d.classification == DiffClassification.UNKNOWN],
         req_by_idx,
+        aligned_pairs=result.alignment.pairs if result.alignment else None,
+        existing_inputs=existing_inputs,
     )
 
 
@@ -1148,7 +1219,7 @@ def _build_job_response(session: Session, job: Job, root_dir: Path) -> JobRespon
         else None
     )
     cfg_dict = json.loads(job.config_json) if job.config_json else {}
-    cfg, _, _ = _config_from_job_json(job.config_json)
+    cfg, _, _ = _load_job_config(job, root_dir)
 
     artifacts = [
         a.kind for a in session.exec(select(Artifact).where(Artifact.job_id == job.id)).all()

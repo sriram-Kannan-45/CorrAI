@@ -49,11 +49,55 @@ def _append_with_tree(
     return child_tree
 
 
+DP_FILEPATH_EXPR = (
+    "${__BeanShell(import org.apache.jmeter.services.FileServer; "
+    "FileServer.getFileServer().getBaseDir();)}"
+)
+
+
+def _thread_group_var_prefix(thread_group_name: str) -> str:
+    """Derive control-variable prefix preserving ThreadGroup identifier (e.g. SCR01 -> SCR01)."""
+    cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", thread_group_name.strip()).strip("_")
+    return cleaned or "SCR01"
+
+
+def _resolve_default_port(
+    default_protocol: str | None,
+    default_port: int | None,
+) -> str:
+    """Return explicit port or standard scheme port (`443` for https, `80` for http)."""
+    if default_port is not None:
+        return str(default_port)
+    proto = (default_protocol or "").strip().lower()
+    if proto == "https":
+        return "443"
+    if proto == "http":
+        return "80"
+    return ""
+
+
+def resolve_csv_dataset_filename(csv_filename: str) -> str:
+    """Resolve a relative CSV path to `${dp_filepath}/<relative_path>` for JMeter CSVDataSet."""
+    raw = csv_filename.strip().replace("\\", "/") or "data/users.csv"
+    if raw.startswith("${") or raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+        return raw
+    if raw.startswith("./"):
+        raw = raw[2:]
+    raw = raw.lstrip("/") or "data/users.csv"
+    return f"${{dp_filepath}}/{raw}"
+
+
 def build_test_plan(
     name: str = "CorrelateIQ Test Plan",
     udv_parameters: list[Parameter] | None = None,
+    *,
+    thread_var_name: str = "SCR01_thread",
+    loop_var_name: str = "SCR01_iteration",
+    default_protocol: str | None = None,
+    default_host: str | None = None,
+    default_port: int | None = None,
 ) -> etree._Element:
-    """Template: JMeter `<TestPlan>` with default ThreadGroup UDVs and optional UDV params."""
+    """Template: JMeter `<TestPlan>` with default ThreadGroup/Host UDVs and optional params."""
     tp = etree.Element(
         "TestPlan",
         guiclass="TestPlanGui",
@@ -77,12 +121,22 @@ def build_test_plan(
     )
     coll = etree.SubElement(udv, "collectionProp", name="Arguments.arguments")
 
-    # Default Thread Group control variables
+    # Default Thread Group, endpoint, and file path control variables
     default_vars: list[tuple[str, str]] = [
-        ("str_01_thread", "1"),
-        ("str_01_iteration", "1"),
+        (thread_var_name, "1"),
+        (loop_var_name, "1"),
         ("dp_rampup", "1"),
     ]
+    eff_proto = (default_protocol or ("https" if default_host else "")).strip().lower()
+    if eff_proto:
+        default_vars.append(("dp_protocol", eff_proto))
+    if default_host:
+        default_vars.append(("dp_host", default_host))
+    eff_port = _resolve_default_port(eff_proto or default_protocol, default_port)
+    if eff_port:
+        default_vars.append(("dp_port", eff_port))
+    default_vars.append(("dp_filepath", DP_FILEPATH_EXPR))
+
     seen_names: set[str] = set()
     for vname, vval in default_vars:
         seen_names.add(vname)
@@ -108,6 +162,8 @@ def build_http_request_defaults(
     protocol: str | None,
     host: str | None,
     port: int | None,
+    *,
+    use_udv_refs: bool = False,
 ) -> etree._Element:
     """Template: HTTP Request Defaults (`<ConfigTestElement>`)."""
     cfg = etree.Element(
@@ -128,9 +184,16 @@ def build_http_request_defaults(
         enabled="true",
     )
     etree.SubElement(args, "collectionProp", name="Arguments.arguments")
-    _string_prop(cfg, "HTTPSampler.domain", host or "")
-    _string_prop(cfg, "HTTPSampler.port", str(port) if port is not None else "")
-    _string_prop(cfg, "HTTPSampler.protocol", protocol or "")
+    if use_udv_refs:
+        eff_proto = (protocol or ("https" if host else "")).strip().lower()
+        eff_port = _resolve_default_port(eff_proto or protocol, port)
+        _string_prop(cfg, "HTTPSampler.domain", "${dp_host}" if host else "")
+        _string_prop(cfg, "HTTPSampler.port", "${dp_port}" if eff_port else "")
+        _string_prop(cfg, "HTTPSampler.protocol", "${dp_protocol}" if eff_proto else "")
+    else:
+        _string_prop(cfg, "HTTPSampler.domain", host or "")
+        _string_prop(cfg, "HTTPSampler.port", str(port) if port is not None else "")
+        _string_prop(cfg, "HTTPSampler.protocol", protocol or "")
     _string_prop(cfg, "HTTPSampler.contentEncoding", "UTF-8")
     _string_prop(cfg, "HTTPSampler.path", "")
     _string_prop(cfg, "HTTPSampler.concurrentPool", "6")
@@ -202,7 +265,7 @@ def build_csv_data_set(
     )
     _string_prop(csv_el, "delimiter", ",")
     _string_prop(csv_el, "fileEncoding", "UTF-8")
-    _string_prop(csv_el, "filename", p_cfg.csv_filename)
+    _string_prop(csv_el, "filename", resolve_csv_dataset_filename(p_cfg.csv_filename))
     _bool_prop(csv_el, "ignoreFirstLine", True)
     _bool_prop(csv_el, "quotedData", False)
     _bool_prop(csv_el, "recycle", p_cfg.recycle_on_eof)
@@ -213,10 +276,10 @@ def build_csv_data_set(
 
 
 def build_thread_group(
-    threads: int | str = "${str_01_thread}",
-    loops: int | str = "${str_01_iteration}",
+    threads: int | str = "${SCR01_thread}",
+    loops: int | str = "${SCR01_iteration}",
     ramp_time: int | str = "${dp_rampup}",
-    name: str = "STR01",
+    name: str = "SCR01",
 ) -> etree._Element:
     """Template: `<ThreadGroup>` with parameterized threads, loops, and ramp-up."""
     tg = etree.Element(
@@ -277,7 +340,10 @@ def build_http_sampler(
         enabled="true",
     )
 
-    use_raw_body = req.body_type in {BodyType.JSON, BodyType.XML, BodyType.RAW} and bool(req.body)
+    use_raw_body = (
+        req.body_type in {BodyType.JSON, BodyType.XML, BodyType.RAW, BodyType.MULTIPART}
+        and bool(req.body)
+    )
     path_with_query = req.path
     if (use_raw_body or req.body_type == BodyType.FORM_URLENCODED) and req.query_params:
         qs = "&".join(f"{k}={v}" for k, v in req.query_params)
@@ -313,11 +379,20 @@ def build_http_sampler(
             _bool_prop(ep, "HTTPArgument.use_equals", True)
             _string_prop(ep, "Argument.name", k)
 
-    dom = "" if (default_host and req.host == default_host) else req.host
-    prt = "" if (default_port == req.port and default_host == req.host) else (
-        str(req.port) if req.port is not None else ""
-    )
-    proto = "" if (default_protocol and req.protocol == default_protocol) else req.protocol
+    same_host = bool(default_host and req.host == default_host)
+    same_proto = bool(default_protocol and req.protocol == default_protocol)
+    same_port = req.port == default_port
+    dom = "" if same_host else req.host
+    proto = "" if same_proto else req.protocol
+    if same_host and same_proto and same_port:
+        prt = ""
+    elif req.port is not None:
+        prt = str(req.port)
+    elif same_proto and default_port is None:
+        prt = ""
+    else:
+        req_p = req.protocol.lower()
+        prt = "443" if req_p == "https" else ("80" if req_p == "http" else "")
 
     _string_prop(sampler, "HTTPSampler.domain", dom)
     _string_prop(sampler, "HTTPSampler.port", prt)
@@ -328,8 +403,38 @@ def build_http_sampler(
     _bool_prop(sampler, "HTTPSampler.follow_redirects", follow_redirects)
     _bool_prop(sampler, "HTTPSampler.auto_redirects", False)
     _bool_prop(sampler, "HTTPSampler.use_keepalive", True)
-    _bool_prop(sampler, "HTTPSampler.DO_MULTIPART_POST", req.body_type == BodyType.MULTIPART)
+    _bool_prop(
+        sampler,
+        "HTTPSampler.DO_MULTIPART_POST",
+        req.body_type == BodyType.MULTIPART and not use_raw_body,
+    )
     return sampler
+
+
+def _build_extractor_comment(corr: Correlation, kind_label: str) -> str:
+    """Build structured TestPlan.comments text with variable, scope, Match No., and Match Count."""
+    parts = [
+        f"CorrelateIQ {kind_label}",
+        f"Var: ${{{corr.var_name}}}",
+        f"Scope: {corr.scope_target or 'body'}",
+        f"Match No.: {corr.match_number}",
+    ]
+    if corr.match_count_run1 is not None and corr.match_count_run2 is not None:
+        if corr.match_count_run1 == corr.match_count_run2:
+            parts.append(
+                f"Match Count: {corr.match_count_run1} "
+                f"(Run 1: {corr.match_count_run1}, Run 2: {corr.match_count_run2})"
+            )
+        else:
+            parts.append(
+                f"Match Count: Run 1={corr.match_count_run1}, Run 2={corr.match_count_run2}"
+            )
+    elif corr.match_count_run1 is not None:
+        parts.append(f"Match Count: {corr.match_count_run1}")
+    if corr.used_in_requests:
+        refs = ", ".join(str(i + 1) for i in corr.used_in_requests)
+        parts.append(f"Used in req(s): {refs}")
+    return " | ".join(parts)
 
 
 def build_regex_extractor(corr: Correlation, namer: Namer) -> etree._Element:
@@ -341,6 +446,7 @@ def build_regex_extractor(corr: Correlation, namer: Namer) -> etree._Element:
         testname=namer.name_extractor(corr.var_name),
         enabled="true",
     )
+    _string_prop(ex, "TestPlan.comments", _build_extractor_comment(corr, "Regex Extractor"))
     use_headers = "true" if corr.scope_target == "headers" else "false"
     _string_prop(ex, "RegexExtractor.useHeaders", use_headers)
     _string_prop(ex, "RegexExtractor.refname", corr.var_name)
@@ -360,6 +466,7 @@ def build_json_extractor(corr: Correlation, namer: Namer) -> etree._Element:
         testname=namer.name_extractor(corr.var_name),
         enabled="true",
     )
+    _string_prop(ex, "TestPlan.comments", _build_extractor_comment(corr, "JSON Extractor"))
     _string_prop(ex, "JSONPostProcessor.referenceNames", corr.var_name)
     _string_prop(ex, "JSONPostProcessor.jsonPathExprs", corr.expression)
     _string_prop(ex, "JSONPostProcessor.match_numbers", str(corr.match_number))
@@ -371,28 +478,51 @@ def build_json_extractor(corr: Correlation, namer: Namer) -> etree._Element:
     return ex
 
 
+_USERNAME_PARAM_CANDIDATES = (
+    "dp_username",
+    "dp_user_name",
+    "dp_user",
+    "dp_login",
+    "dp_user_id",
+    "dp_userid",
+    "dp_email",
+)
+
+
+def _resolve_username_var(parameters: list[Parameter]) -> str | None:
+    """Return the JMeter username parameter name (e.g. `dp_username`) if parameterized."""
+    fields = [p.field for p in parameters if p.field]
+    field_set = set(fields)
+    for cand in _USERNAME_PARAM_CANDIDATES:
+        if cand in field_set:
+            return cand
+    for f in fields:
+        lower = f.lower()
+        if "username" in lower or "user_name" in lower:
+            return f
+    return None
+
+
+def build_custom_assertion_message(expected_text: str, username_var: str | None = None) -> str:
+    """Format JMeter ResponseAssertion custom failure message."""
+    clean = expected_text.strip()
+    if len(clean) >= 2 and clean.startswith('"') and clean.endswith('"'):
+        clean = clean[1:-1]
+    prefix = f'Expected to contain "{clean}"'
+    tail = "${__threadGroupName()} || ${__samplerName()} || ${__BeanShell(vars.getIteration();,)}"
+    if username_var:
+        return f"{prefix} || ${{{username_var}}} || {tail}"
+    return f"{prefix} || {tail}"
+
+
 def build_response_assertion(
-    req: Request, namer: Namer
+    req: Request,
+    namer: Namer,
+    *,
+    username_var: str | None = None,
 ) -> list[etree._Element]:
-    """Template: `<ResponseAssertion>` for status code and safe static body check."""
+    """Template: `<ResponseAssertion>` for safe static body check (no status code assertion)."""
     assertions: list[etree._Element] = []
-    if req.status_code:
-        ra = etree.Element(
-            "ResponseAssertion",
-            guiclass="AssertionGui",
-            testclass="ResponseAssertion",
-            testname=namer.name_assertion(f"Status_{req.status_code}"),
-            enabled="true",
-        )
-        # Note: Apache JMeter ResponseAssertion uses property name "Asserion.test_strings"
-        coll = etree.SubElement(ra, "collectionProp", name="Asserion.test_strings")
-        sp = etree.SubElement(coll, "stringProp", name="status")
-        sp.text = req.status_code
-        _string_prop(ra, "Assertion.custom_message", "")
-        _string_prop(ra, "Assertion.test_field", "Assertion.response_code")
-        _bool_prop(ra, "Assertion.assume_success", False)
-        _int_prop(ra, "Assertion.test_type", 8)  # Equals
-        assertions.append(ra)
 
     # Simple static body check (never assert on dynamic values)
     body_token = _safe_static_body_token(req)
@@ -404,10 +534,15 @@ def build_response_assertion(
             testname=namer.name_assertion("BodyContains"),
             enabled="true",
         )
+        # Note: Apache JMeter ResponseAssertion uses property name "Asserion.test_strings"
         coll_b = etree.SubElement(ra_body, "collectionProp", name="Asserion.test_strings")
         sp_b = etree.SubElement(coll_b, "stringProp", name="body_token")
         sp_b.text = body_token
-        _string_prop(ra_body, "Assertion.custom_message", "")
+        _string_prop(
+            ra_body,
+            "Assertion.custom_message",
+            build_custom_assertion_message(body_token, username_var),
+        )
         _string_prop(ra_body, "Assertion.test_field", "Assertion.response_data")
         _bool_prop(ra_body, "Assertion.assume_success", False)
         _int_prop(ra_body, "Assertion.test_type", 16)  # Substring
@@ -534,14 +669,28 @@ def generate_jmx(
     param_mode = cfg.parameterization.mode.lower()
     use_udv = param_mode == "udv"
     use_csv = not use_udv
+    tg_name = cfg.naming.thread_group_name
+    tg_prefix = _thread_group_var_prefix(tg_name)
+    thread_var = f"{tg_prefix}_thread"
+    loop_var = f"{tg_prefix}_iteration"
 
-    test_plan = build_test_plan(udv_parameters=parameters if (parameters and use_udv) else None)
+    test_plan = build_test_plan(
+        udv_parameters=parameters if (parameters and use_udv) else None,
+        thread_var_name=thread_var,
+        loop_var_name=loop_var,
+        default_protocol=default_protocol,
+        default_host=default_host,
+        default_port=default_port,
+    )
     plan_tree = _append_with_tree(root_tree, test_plan)
 
     # Global TestPlan config elements
     if default_host or default_protocol or default_port is not None:
         _append_with_tree(
-            plan_tree, build_http_request_defaults(default_protocol, default_host, default_port)
+            plan_tree,
+            build_http_request_defaults(
+                default_protocol, default_host, default_port, use_udv_refs=True
+            ),
         )
     if common_headers:
         _append_with_tree(plan_tree, build_header_manager(common_headers))
@@ -557,10 +706,10 @@ def generate_jmx(
         _append_with_tree(plan_tree, build_csv_data_set(parameters, cfg, active_namer))
 
     tg = build_thread_group(
-        threads="${str_01_thread}",
-        loops="${str_01_iteration}",
+        threads=f"${{{thread_var}}}",
+        loops=f"${{{loop_var}}}",
         ramp_time="${dp_rampup}",
-        name=cfg.naming.thread_group_name,
+        name=tg_name,
     )
     tg_tree = _append_with_tree(plan_tree, tg)
 
@@ -574,6 +723,8 @@ def generate_jmx(
     for c in approved_corrs:
         assert c.source_request_index is not None
         corrs_by_source.setdefault(c.source_request_index, []).append(c)
+
+    username_var = _resolve_username_var(parameters)
 
     for tx in transactions:
         tc_el = build_transaction_controller(tx.name, generate_parent_sample=True)
@@ -608,7 +759,7 @@ def generate_jmx(
                     _append_with_tree(sampler_tree, build_regex_extractor(corr, active_namer))
 
             # Child 3: Response Assertions
-            for ra in build_response_assertion(req, active_namer):
+            for ra in build_response_assertion(req, active_namer, username_var=username_var):
                 _append_with_tree(sampler_tree, ra)
 
             # Child 4: Constant Timer (if think time above threshold)

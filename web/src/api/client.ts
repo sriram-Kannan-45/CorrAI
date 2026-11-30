@@ -1,5 +1,6 @@
 import type {
   CorrelationItem,
+  FilterPreviewResponse,
   Job,
   JobListItem,
   Project,
@@ -56,7 +57,7 @@ export const api = {
   uploadJob: (
     projectId: string,
     run1: File,
-    run2: File,
+    run2: File | null,
     inputs: File | null,
     onProgress?: (pct: number) => void,
     recordedJmx?: File | null
@@ -64,7 +65,9 @@ export const api = {
     return new Promise((resolve, reject) => {
       const form = new FormData();
       form.append("run1", run1);
-      form.append("run2", run2);
+      if (run2) {
+        form.append("run2", run2);
+      }
       if (inputs) {
         form.append("inputs", inputs);
       }
@@ -102,16 +105,40 @@ export const api = {
       transaction_names?: string[];
       user_inputs?: UserInputRow[];
       param_mode?: "csv" | "udv";
+      include_hosts?: string[];
       exclude_hosts?: string[];
       exclude_extensions?: string[];
+      exclude_methods?: string[];
       exclude_url_regex?: string[];
+      exclude_content_types?: string[];
       think_time_gap_ms?: number;
       min_value_length?: number;
       alignment_min_confidence?: number;
       mask_sensitive?: boolean;
+      detect_same_value_tokens?: boolean;
+      detect_same_value_dates?: boolean;
     }
   ) =>
     requestJson<Job>(`/api/jobs/${jobId}/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  previewJobFilters: (
+    jobId: string,
+    payload: {
+      app_host?: string | null;
+      include_hosts?: string[];
+      exclude_hosts?: string[];
+      exclude_extensions?: string[];
+      exclude_methods?: string[];
+      exclude_url_regex?: string[];
+      exclude_content_types?: string[];
+      alignment_min_confidence?: number;
+    }
+  ) =>
+    requestJson<FilterPreviewResponse>(`/api/jobs/${jobId}/filters/preview`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -218,6 +245,25 @@ export const api = {
 
   getDefaultSettings: () =>
     requestJson<{ yaml_text: string }>("/api/settings/default"),
+
+  getParsedSettings: () =>
+    requestJson<{
+      filters?: {
+        include_hosts?: string[];
+        exclude_hosts?: string[];
+        exclude_extensions?: string[];
+        exclude_methods?: string[];
+        exclude_url_regex?: string[];
+        exclude_content_types?: string[];
+      };
+      grouping?: { think_time_gap_ms?: number };
+      diff?: { min_value_length?: number };
+      alignment?: { min_confidence?: number };
+      correlation?: {
+        mask_sensitive?: boolean;
+        detect_same_value_tokens?: boolean;
+      };
+    }>("/api/settings/parsed"),
 
   updateDefaultSettings: (yaml_text: string) =>
     requestJson<{ yaml_text: string }>("/api/settings/default", {

@@ -138,6 +138,57 @@ export interface JobListItem {
   summary: JobSummary | null;
 }
 
+export interface HostFilterSummary {
+  host: string;
+  protocol: string;
+  port: number | null;
+  run1_total: number;
+  run2_total: number;
+  kept_count: number;
+  filtered_count: number;
+  methods: string[];
+  sample_paths: string[];
+  status: "kept" | "mixed" | "excluded";
+}
+
+export interface KeptPreviewItem {
+  index: number;
+  method: string;
+  host: string;
+  port: number | null;
+  protocol: string;
+  path: string;
+  url: string;
+  content_type: string;
+  status_code: string;
+}
+
+export interface FilteredPreviewItem {
+  index: number;
+  method: string;
+  host: string;
+  path: string;
+  url: string;
+  rule: string;
+  reason: string;
+  content_type: string;
+}
+
+export interface FilterPreviewResponse {
+  total_run1: number;
+  kept_run1: number;
+  filtered_run1: number;
+  total_run2: number;
+  kept_run2: number;
+  filtered_run2: number;
+  alignment_passed: boolean;
+  alignment_confidence: number;
+  alignment_message: string;
+  hosts: HostFilterSummary[];
+  kept_preview: KeptPreviewItem[];
+  filtered_preview: FilteredPreviewItem[];
+}
+
 export interface CorrelationItem {
   id: string;
   corr_key: string;
@@ -148,6 +199,8 @@ export interface CorrelationItem {
   expression: string;
   extractor_type: string;
   match_number: number;
+  match_count_run1?: number | null;
+  match_count_run2?: number | null;
   scope_target: string;
   confidence: number;
   validated: boolean;

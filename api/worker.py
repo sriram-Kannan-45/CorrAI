@@ -30,7 +30,9 @@ def build_bundle_zip(
         for arcname, file_path in files.items():
             if not file_path.exists():
                 continue
-            if param_mode == "udv" and arcname.endswith("users.csv"):
+            if param_mode == "udv" and arcname.startswith("enhanced script/") and arcname.endswith(
+                ".csv"
+            ):
                 continue
             zf.write(file_path, arcname=arcname)
     return zip_path
@@ -40,10 +42,14 @@ def _config_from_job_json(raw_json: str, base_yaml: Path | None = None) -> tuple
     data = json.loads(raw_json) if raw_json else {}
     overrides: dict[str, Any] = {}
     filter_ov: dict[str, Any] = {}
+    if data.get("include_hosts") is not None:
+        filter_ov["include_hosts"] = data["include_hosts"]
     if data.get("exclude_hosts") is not None:
         filter_ov["exclude_hosts"] = data["exclude_hosts"]
     if data.get("exclude_extensions") is not None:
         filter_ov["exclude_extensions"] = data["exclude_extensions"]
+    if data.get("exclude_methods") is not None:
+        filter_ov["exclude_methods"] = data["exclude_methods"]
     if data.get("exclude_url_regex") is not None:
         filter_ov["exclude_url_regex"] = data["exclude_url_regex"]
     if data.get("exclude_content_types") is not None:
@@ -57,9 +63,16 @@ def _config_from_job_json(raw_json: str, base_yaml: Path | None = None) -> tuple
         overrides["diff"] = {"min_value_length": int(data["min_value_length"])}
     if data.get("alignment_min_confidence") is not None:
         overrides["alignment"] = {"min_confidence": float(data["alignment_min_confidence"])}
+    corr_ov: dict[str, Any] = {}
     if data.get("mask_sensitive") is not None:
         overrides["reporting"] = {"mask_sensitive": bool(data["mask_sensitive"])}
-        overrides["correlation"] = {"mask_sensitive": bool(data["mask_sensitive"])}
+        corr_ov["mask_sensitive"] = bool(data["mask_sensitive"])
+    if data.get("detect_same_value_tokens") is not None:
+        corr_ov["detect_same_value_tokens"] = bool(data["detect_same_value_tokens"])
+    if data.get("detect_same_value_dates") is not None:
+        corr_ov["detect_same_value_dates"] = bool(data["detect_same_value_dates"])
+    if corr_ov:
+        overrides["correlation"] = corr_ov
     if data.get("app_host") is not None:
         overrides["app_host"] = data["app_host"] or None
     if data.get("transaction_names") is not None:
@@ -78,6 +91,8 @@ def persist_pipeline_outputs(
     job: Job,
     job_dir: Path,
     result: PipelineResult,
+    *,
+    csv_filename: str | None = None,
 ) -> None:
     """Persist artifacts, correlations, parameters, and summary into SQLite + disk."""
     out_dir = job_dir / "out"
@@ -85,6 +100,15 @@ def persist_pipeline_outputs(
     param_mode = str(cfg_dict.get("param_mode") or "csv")
     if param_mode not in {"csv", "udv"}:
         param_mode = "csv"
+
+    resolved_csv = csv_filename
+    if not resolved_csv:
+        settings_yaml = job_dir.parent.parent / "config.override.yaml"
+        cfg_obj, _, _ = _config_from_job_json(
+            job.config_json,
+            base_yaml=settings_yaml if settings_yaml.exists() else None,
+        )
+        resolved_csv = cfg_obj.parameterization.csv_filename
 
     rec_jmx = job_dir / "recorded.jmx"
     written = write_pipeline_outputs(
@@ -94,6 +118,7 @@ def persist_pipeline_outputs(
         run2_path=job_dir / "run2.xml",
         recorded_jmx_path=rec_jmx if rec_jmx.is_file() else None,
         param_mode=param_mode,
+        csv_filename=resolved_csv,
     )
     bundle_path = build_bundle_zip(job_dir, written, param_mode=param_mode)
 
@@ -103,8 +128,10 @@ def persist_pipeline_outputs(
         "report.csv": written["report.csv"],
         "bundle.zip": bundle_path,
     }
-    if "enhanced script/data/users.csv" in written:
-        artifact_map["users.csv"] = written["enhanced script/data/users.csv"]
+    for key, path in written.items():
+        if key.startswith("enhanced script/") and key.endswith(".csv"):
+            artifact_map["users.csv"] = path
+            break
 
     # Save full PipelineResult JSON for regeneration / UI inspection
     (job_dir / "result.json").write_text(result.model_dump_json(), encoding="utf-8")
@@ -260,7 +287,13 @@ class JobWorker:
                     stage_callback=_update_stage,
                     restored_run1_indices=restored,
                 )
-                persist_pipeline_outputs(session, job, job_dir, result)
+                persist_pipeline_outputs(
+                    session,
+                    job,
+                    job_dir,
+                    result,
+                    csv_filename=cfg.parameterization.csv_filename,
+                )
             except PipelineError as exc:
                 job.status = "failed"
                 job.stage = "Failed"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -10,7 +11,12 @@ import typer
 from correlateiq.config import load_config
 from correlateiq.ingest import check_readiness
 from correlateiq.model import ReadinessMode
-from correlateiq.pipeline import PipelineError, run_pipeline, write_pipeline_outputs
+from correlateiq.pipeline import (
+    PipelineError,
+    inspect_filters_for_runs,
+    run_pipeline,
+    write_pipeline_outputs,
+)
 
 app = typer.Typer(
     name="correlateiq",
@@ -51,7 +57,10 @@ def check_cmd(
 @app.command("run")
 def run_cmd(
     run1: Annotated[Path, typer.Option("--run1", help="Path to Run 1 XML JTL file.")],
-    run2: Annotated[Path, typer.Option("--run2", help="Path to Run 2 XML JTL file.")],
+    run2: Annotated[
+        Path | None,
+        typer.Option("--run2", help="Path to Run 2 XML JTL file (defaults to Run 1 if omitted)."),
+    ] = None,
     config: Annotated[
         Path | None, typer.Option("--config", help="Optional YAML config file.")
     ] = None,
@@ -66,17 +75,41 @@ def run_cmd(
             help="Optional non-correlated JMX used to map APIs into Transaction Controllers.",
         ),
     ] = None,
+    auto_inputs: Annotated[
+        bool,
+        typer.Option(
+            "--auto-inputs/--no-auto-inputs",
+            help="Automatically detect and parameterize login/form/JSON user inputs (username, password, etc.).",  # noqa: E501
+        ),
+    ] = True,
+    same_value: Annotated[
+        bool | None,
+        typer.Option(
+            "--same-value/--no-same-value",
+            help="Detect server-sourced and daily dynamic values even when identical in both runs.",
+        ),
+    ] = None,
     out: Annotated[Path, typer.Option("--out", help="Output directory.")] = Path("./out"),
 ) -> None:
     """Run the full correlation pipeline and write final.jmx, users.csv, and reports."""
     cfg = load_config(config)
+    if same_value is not None:
+        cfg = cfg.model_copy(
+            update={
+                "correlation": cfg.correlation.model_copy(
+                    update={"detect_same_value_tokens": same_value}
+                )
+            }
+        )
+    effective_run2 = run2 if run2 is not None else run1
     try:
         result = run_pipeline(
             run1,
-            run2,
+            effective_run2,
             config=cfg,
             inputs_path=inputs,
             recorded_jmx_path=recorded_jmx,
+            auto_inputs=auto_inputs,
         )
     except (PipelineError, ValueError) as exc:
         typer.echo(f"Pipeline stopped: {exc}", err=True)
@@ -86,9 +119,10 @@ def run_cmd(
         result,
         out,
         run1_path=run1,
-        run2_path=run2,
+        run2_path=effective_run2,
         recorded_jmx_path=recorded_jmx,
         param_mode=cfg.parameterization.mode,
+        csv_filename=cfg.parameterization.csv_filename,
     )
     typer.echo(
         f"Kept {len(result.run1_kept)}/{result.run1_requests_total} requests | "
@@ -98,6 +132,40 @@ def run_cmd(
     )
     for name, path in written.items():
         typer.echo(f"Wrote {name}: {path}")
+
+
+@app.command("inspect-filters")
+def inspect_filters_cmd(
+    run1: Annotated[Path, typer.Option("--run1", help="Path to Run 1 XML JTL file.")],
+    run2: Annotated[
+        Path | None,
+        typer.Option("--run2", help="Optional Run 2 XML JTL file (defaults to Run 1)."),
+    ] = None,
+    config: Annotated[
+        Path | None, typer.Option("--config", help="Optional YAML config file.")
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON summary for hosts and filters."),
+    ] = False,
+) -> None:
+    """Inspect discovered hosts and filter impact after loading Run 1 and Run 2 XML JTLs."""
+    cfg = load_config(config)
+    summary = inspect_filters_for_runs(run1, run2, config=cfg)
+    if as_json:
+        typer.echo(json.dumps(summary))
+        return
+    typer.echo(
+        f"Run 1 kept {summary['kept_run1']}/{summary['total_run1']} | "
+        f"Run 2 kept {summary['kept_run2']}/{summary['total_run2']} | "
+        f"Alignment: {'PASS' if summary['alignment_passed'] else 'FAIL'} "
+        f"({summary['alignment_confidence'] * 100:.0f}%)"
+    )
+    for h in summary["hosts"]:
+        typer.echo(
+            f"  - {h['host']} [{h['status']}]: kept={h['kept_count']}, "
+            f"filtered={h['filtered_count']} ({', '.join(h['methods'])})"
+        )
 
 
 @app.command("serve")

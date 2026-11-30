@@ -209,6 +209,8 @@ class Correlation(BaseModel):
     extractor_type: ExtractorType | None = None
     expression: str = ""
     match_number: int = 1
+    match_count_run1: int | None = None
+    match_count_run2: int | None = None
     default_value: str = ""
     scope_target: str = "body"  # body | headers | url
     encoding: str = "raw"  # raw | url | html | base64

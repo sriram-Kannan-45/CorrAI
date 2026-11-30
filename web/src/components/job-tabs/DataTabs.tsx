@@ -37,7 +37,10 @@ export const FilteredTab = memo(function FilteredTab({
     <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#111827] overflow-hidden shadow-card">
       <TableToolbar
         search={search}
-        onSearchChange={setSearch}
+        onSearchChange={(val) => {
+          setSearch(val);
+          setPage(1);
+        }}
         placeholder="Search filtered URL, method, or rule..."
         totalCount={filtered.length}
         filteredCount={items.length}
@@ -120,7 +123,10 @@ export const AlignmentTab = memo(function AlignmentTab({
     <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#111827] overflow-hidden shadow-card">
       <TableToolbar
         search={search}
-        onSearchChange={setSearch}
+        onSearchChange={(val) => {
+          setSearch(val);
+          setPage(1);
+        }}
         placeholder="Search aligned endpoint path or match type..."
         totalCount={alignment.pairs.length}
         filteredCount={items.length}

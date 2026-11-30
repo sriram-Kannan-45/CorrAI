@@ -80,7 +80,7 @@ export const SummaryTab = memo(function SummaryTab({ summary, onJumpTab }: Summa
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {summary.needs_review_count > 0
-              ? `${summary.needs_review_count} dynamic/unknown item(s) need review or promotion to DP_* parameters.`
+              ? `${summary.needs_review_count} dynamic/unknown item(s) need review or promotion to dp_* parameters.`
               : "All dynamic correlations are validated. Your final.jmx & bundle.zip are ready to download."}
           </p>
           <div className="flex flex-wrap gap-2">

@@ -42,12 +42,14 @@ def test_namer_interface_and_rule_based_namer() -> None:
     namer: Namer = RuleBasedNamer()
     r_login = Request(index=0, method="GET", path="/login")
     r_search = Request(index=1, method="GET", path="/search/results")
+    r_demo = Request(index=2, method="POST", path="/api/demo")
 
     assert namer.name_transaction(1, r_login) == "T01_Login"
     assert namer.name_transaction(2, r_search) == "T02_SearchResults"
     assert namer.name_transaction(1, r_login, override_name="SignIn") == "T01_SignIn"
-    assert namer.name_sampler(1, 1, r_login) == "T01_01_GET_/login"
-    assert namer.name_extractor("DC_csrfToken") == "EX_DC_csrfToken"
+    assert namer.name_sampler(1, 1, r_login) == "SCR01_T01_R01_login"
+    assert namer.name_sampler(1, 1, r_demo) == "SCR01_T01_R01_api/demo"
+    assert namer.name_extractor("dc_csrf_token") == "EX_dc_csrf_token"
     assert namer.name_assertion("Status_200") == "AS_Status_200"
     assert namer.name_csv("users.csv") == "CSV_users"
     assert namer.name_timer("Login") == "TM_Login_ThinkTime"
@@ -75,20 +77,30 @@ def test_jmx_element_templates_valid_xml() -> None:
     assert cache.findtext("boolProp[@name='clearEachIteration']") == "true"
 
     csv_el = build_csv_data_set(
-        [Parameter(id="p1", field="DP_username", run1_value="a", run2_value="b")], cfg, namer
+        [Parameter(id="p1", field="dp_username", run1_value="a", run2_value="b")], cfg, namer
     )
-    assert csv_el.findtext("stringProp[@name='variableNames']") == "DP_username"
-    assert csv_el.findtext("stringProp[@name='filename']") == "data/users.csv"
+    assert csv_el.findtext("stringProp[@name='variableNames']") == "dp_username"
+    assert csv_el.findtext("stringProp[@name='filename']") == "${dp_filepath}/data/users.csv"
+
+    custom_csv_cfg = CorrelateConfig.load(
+        overrides={"parameterization": {"csv_filename": "data/user.csv"}}
+    )
+    custom_csv_el = build_csv_data_set(
+        [Parameter(id="p1", field="dp_username", run1_value="a", run2_value="b")],
+        custom_csv_cfg,
+        namer,
+    )
+    assert custom_csv_el.findtext("stringProp[@name='filename']") == "${dp_filepath}/data/user.csv"
 
     tg = build_thread_group()
-    assert tg.get("testname") == "STR01"
-    assert tg.findtext("stringProp[@name='ThreadGroup.num_threads']") == "${str_01_thread}"
+    assert tg.get("testname") == "SCR01"
+    assert tg.findtext("stringProp[@name='ThreadGroup.num_threads']") == "${SCR01_thread}"
     assert tg.findtext("stringProp[@name='ThreadGroup.ramp_time']") == "${dp_rampup}"
     assert (
         tg.findtext(
             "elementProp[@name='ThreadGroup.main_controller']/stringProp[@name='LoopController.loops']"
         )
-        == "${str_01_iteration}"
+        == "${SCR01_iteration}"
     )
 
     tc = build_transaction_controller("T01_Login", True)
@@ -139,8 +151,23 @@ def test_jmx_element_templates_valid_xml() -> None:
     ras = build_response_assertion(
         Request(index=0, status_code="200", response_data='{"status":"ok"}'), namer
     )
-    assert len(ras) == 2
-    assert ras[0].findtext("collectionProp[@name='Asserion.test_strings']/stringProp") == "200"
+    assert len(ras) == 1
+    assert ras[0].findtext("stringProp[@name='Assertion.test_field']") == "Assertion.response_data"
+    assert ras[0].findtext("collectionProp[@name='Asserion.test_strings']/stringProp") == '"status"'
+    assert ras[0].findtext("stringProp[@name='Assertion.custom_message']") == (
+        'Expected to contain "status" || ${__threadGroupName()} || ${__samplerName()} '
+        "|| ${__BeanShell(vars.getIteration();,)}"
+    )
+    ras_with_user = build_response_assertion(
+        Request(index=0, status_code="200", response_data="<title>Sunline BDS System</title>"),
+        namer,
+        username_var="dp_username",
+    )
+    assert len(ras_with_user) == 1
+    assert ras_with_user[0].findtext("stringProp[@name='Assertion.custom_message']") == (
+        'Expected to contain "<title>Sunline BDS System</title>" || ${dp_username} '
+        "|| ${__threadGroupName()} || ${__samplerName()} || ${__BeanShell(vars.getIteration();,)}"
+    )
 
     tm = build_constant_timer(1500, "Login", namer)
     assert tm.findtext("stringProp[@name='ConstantTimer.delay']") == "1500"
@@ -175,25 +202,69 @@ def test_full_pipeline_acceptance_and_no_dynamic_literals(tmp_path: Path) -> Non
     assert len(root.xpath(".//CacheManager")) == 1
     assert len(root.xpath(".//CookieManager")) == 1
     assert len(root.xpath(".//ResultCollector")) == 1
-    assert root.find(".//ThreadGroup").get("testname") == "STR01"
+    assert root.find(".//ThreadGroup").get("testname") == "SCR01"
 
-    # CSV mode keeps DP_username out of TestPlan UDV, while keeping ThreadGroup control vars
-    udv_names = root.xpath(
-        ".//TestPlan/elementProp[@name='TestPlan.user_defined_variables']//elementProp[@elementType='Argument']/stringProp[@name='Argument.name']/text()"
+    # CSV mode keeps dp_username out of TestPlan UDV, while keeping ThreadGroup & filepath UDVs
+    udv_args = root.xpath(
+        ".//TestPlan/elementProp[@name='TestPlan.user_defined_variables']//elementProp[@elementType='Argument']"
     )
-    assert udv_names == ["str_01_thread", "str_01_iteration", "dp_rampup"]
+    udv_names = [a.findtext("stringProp[@name='Argument.name']") for a in udv_args]
+    udv_values = {
+        a.findtext("stringProp[@name='Argument.name']"): a.findtext(
+            "stringProp[@name='Argument.value']"
+        )
+        for a in udv_args
+    }
+    assert udv_names == [
+        "SCR01_thread",
+        "SCR01_iteration",
+        "dp_rampup",
+        "dp_protocol",
+        "dp_host",
+        "dp_port",
+        "dp_filepath",
+    ]
+    assert udv_values["SCR01_thread"] == "1"
+    assert udv_values["SCR01_iteration"] == "1"
+    assert udv_values["dp_protocol"] == "http"
+    assert udv_values["dp_host"] == "app.example.local"
+    assert udv_values["dp_port"] == "8080"
+    assert udv_values["dp_filepath"] == (
+        "${__BeanShell(import org.apache.jmeter.services.FileServer; "
+        "FileServer.getFileServer().getBaseDir();)}"
+    )
+    req_def = root.find(".//ConfigTestElement[@testname='HTTP Request Defaults']")
+    assert req_def is not None
+    assert req_def.findtext("stringProp[@name='HTTPSampler.protocol']") == "${dp_protocol}"
+    assert req_def.findtext("stringProp[@name='HTTPSampler.domain']") == "${dp_host}"
+    assert req_def.findtext("stringProp[@name='HTTPSampler.port']") == "${dp_port}"
+
+    rx_comment = root.findtext(".//RegexExtractor/stringProp[@name='TestPlan.comments']")
+    assert rx_comment is not None
+    assert "Match No.: 1" in rx_comment and "Match Count: 1" in rx_comment
+    jx_comment = root.findtext(".//JSONPostProcessor/stringProp[@name='TestPlan.comments']")
+    assert jx_comment is not None and "Match Count: 1" in jx_comment
 
     # Confirm extractors sit under the right samplers (before first use)
     samplers = root.xpath(".//HTTPSamplerProxy")
-    assert samplers[0].get("testname") == "T01_01_GET_/login"
+    assert samplers[0].get("testname") == "SCR01_T01_R01_login"
     # No hard-coded dynamic or user input values remain literally in the JMX!
     for forbidden in ("AB12", "ZX99", "501", "777", "alice", "bob"):
         assert forbidden not in result.jmx_xml, f"Found unparameterized literal: {forbidden}"
 
-    assert "${DC_csrfToken}" in result.jmx_xml
-    assert "${DC_orderId}" in result.jmx_xml
-    assert "${DP_username}" in result.jmx_xml
-    assert result.users_csv.strip().splitlines() == ["DP_username", "alice", "bob"]
+    assert "${dc_csrf_token}" in result.jmx_xml
+    assert "${dc_order_id}" in result.jmx_xml
+    assert "${dp_username}" in result.jmx_xml
+    assert result.users_csv.strip().splitlines() == ["dp_username", "alice", "bob"]
+    assert "Assertion.response_code" not in result.jmx_xml
+    assert "AS_Status_" not in result.jmx_xml
+    custom_msgs = root.xpath(
+        ".//ResponseAssertion//stringProp[@name='Assertion.custom_message']/text()"
+    )
+    assert (
+        'Expected to contain "<title>Login</title>" || ${dp_username} || ${__threadGroupName()} '
+        "|| ${__samplerName()} || ${__BeanShell(vars.getIteration();,)}"
+    ) in custom_msgs
 
     # Sensitive masking in reports
     assert "AB12" not in result.report_html
@@ -280,10 +351,20 @@ def test_udv_parameterization_mode_populates_test_plan_variables(tmp_path: Path)
         )
         for a in udv_args
     }
-    assert names == ["str_01_thread", "str_01_iteration", "dp_rampup", "DP_username"]
-    assert values["DP_username"] == "alice"
-    assert values["str_01_thread"] == "1"
-    assert "${DP_username}" in result.jmx_xml
+    assert names == [
+        "SCR01_thread",
+        "SCR01_iteration",
+        "dp_rampup",
+        "dp_protocol",
+        "dp_host",
+        "dp_port",
+        "dp_filepath",
+        "dp_username",
+    ]
+    assert values["dp_username"] == "alice"
+    assert values["SCR01_thread"] == "1"
+    assert values["SCR01_iteration"] == "1"
+    assert "${dp_username}" in result.jmx_xml
 
 
 def _sample_recorded_jmx() -> str:
@@ -363,9 +444,9 @@ def test_recorded_jmx_maps_apis_to_transaction_controllers(tmp_path: Path) -> No
     root = etree.fromstring(result.jmx_xml.encode("utf-8"))
     tc_names = [el.get("testname") for el in root.xpath(".//TransactionController")]
     assert tc_names == ["T01_OpenLogin", "T02_SubmitCredentials", "T03_PlaceAndViewOrder"]
-    assert "${DC_csrfToken}" in result.jmx_xml
-    assert "${DC_orderId}" in result.jmx_xml
-    assert "${DP_username}" in result.jmx_xml
+    assert "${dc_csrf_token}" in result.jmx_xml
+    assert "${dc_order_id}" in result.jmx_xml
+    assert "${dp_username}" in result.jmx_xml
 
     # CLI `--jmx` also writes `recorded script/recorded.jmx`
     out_dir = tmp_path / "cli_out"
@@ -387,3 +468,129 @@ def test_recorded_jmx_maps_apis_to_transaction_controllers(tmp_path: Path) -> No
     )
     assert res.exit_code == 0
     assert (out_dir / "recorded script" / "recorded.jmx").exists()
+
+
+def _wrap_json_login_jtl(username: str, password_b64: str) -> str:
+    body = f'{{"username":"{username}","password":"{password_b64}"}}'
+    prof = f'{{"username":"{username}","role":"superadmin"}}'
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<testResults version="1.2">
+<httpSample t="90" lt="90" ts="1700000000000" s="true" lb="/admin/login" rc="200" rm="OK">
+  <responseHeader class="java.lang.String">HTTP/1.1 200 OK
+Content-Type: application/json
+</responseHeader>
+  <requestHeader class="java.lang.String">Host: api.demo.local
+Content-Type: text/plain;charset=UTF-8
+</requestHeader>
+  <responseData class="java.lang.String">&quot;Auth_token: tok_123456&quot;</responseData>
+  <method class="java.lang.String">POST</method>
+  <queryString class="java.lang.String"></queryString>
+  <java.net.URL>https://api.demo.local/admin/login</java.net.URL>
+  <samplerData class="java.lang.String">POST https://api.demo.local/admin/login
+
+POST data:
+{body}
+
+[no cookies]
+</samplerData>
+</httpSample>
+<httpSample t="40" lt="40" ts="1700000000500" s="true" lb="/profile" rc="200" rm="OK">
+  <responseHeader class="java.lang.String">HTTP/1.1 200 OK
+Content-Type: application/json
+</responseHeader>
+  <requestHeader class="java.lang.String">Host: api.demo.local
+Content-Type: application/json
+</requestHeader>
+  <responseData class="java.lang.String">{{"status":"ok"}}</responseData>
+  <method class="java.lang.String">POST</method>
+  <queryString class="java.lang.String">{prof}</queryString>
+  <java.net.URL>https://api.demo.local/profile</java.net.URL>
+</httpSample>
+</testResults>
+"""
+
+
+def test_json_base64_credentials_parameterized_without_corrupting_keys_or_paths(
+    tmp_path: Path,
+) -> None:
+    # 1. Identical credentials {"username":"admin","password":"YWRtaW4="} in both runs
+    r1 = tmp_path / "same_r1.xml"
+    r2 = tmp_path / "same_r2.xml"
+    r1.write_text(_wrap_json_login_jtl("admin", "YWRtaW4="), encoding="utf-8")
+    r2.write_text(_wrap_json_login_jtl("admin", "YWRtaW4="), encoding="utf-8")
+
+    res_same = run_pipeline(r1, r2, auto_inputs=True)
+    assert [p.field for p in res_same.parameters] == ["dp_username", "dp_password"]
+    assert res_same.users_csv.strip().splitlines() == [
+        "dp_username,dp_password",
+        "admin,YWRtaW4=",
+        "admin,YWRtaW4=",
+    ]
+    assert '{"username":"${dp_username}","password":"${dp_password}"}' in res_same.jmx_xml
+    # Must NOT corrupt /admin/login path or "role":"superadmin" substring!
+    assert "/admin/login" in res_same.jmx_xml
+    assert "/${dp_username}/login" not in res_same.jmx_xml
+    assert "superadmin" in res_same.jmx_xml
+    assert "super${dp_username}" not in res_same.jmx_xml
+
+    # 2. Differing base64 (no '=' padding, 12 chars) + short username via CLI `--auto-inputs`
+    r2_diff = tmp_path / "diff_r2.xml"
+    r2_diff.write_text(_wrap_json_login_jtl("user2", "dXNlcjEyMzQ1"), encoding="utf-8")
+    out_dir = tmp_path / "cli_json_out"
+    cli_res = CliRunner().invoke(
+        app,
+        ["run", "--run1", str(r1), "--run2", str(r2_diff), "--out", str(out_dir)],
+    )
+    assert cli_res.exit_code == 0
+    csv_raw = (out_dir / "enhanced script" / "data" / "users.csv").read_text(encoding="utf-8")
+    csv_lines = csv_raw.strip().splitlines()
+    assert csv_lines == [
+        "dp_username,dp_password",
+        "admin,YWRtaW4=",
+        "user2,dXNlcjEyMzQ1",
+    ]
+    jmx_text = (out_dir / "enhanced script" / "final.jmx").read_text(encoding="utf-8")
+    assert '{"username":"${dp_username}","password":"${dp_password}"}' in jmx_text
+    assert "/admin/login" in jmx_text
+    assert "superadmin" in jmx_text
+
+
+def test_snake_case_variables_and_custom_csv_filename_with_dp_filepath(tmp_path: Path) -> None:
+    from correlateiq.extractors import to_snake_var_name
+    from correlateiq.parameterize import to_param_var_name
+    from correlateiq.pipeline import write_pipeline_outputs
+
+    assert to_snake_var_name("csrf") == "dc_csrf_token"
+    assert to_snake_var_name("csrfToken") == "dc_csrf_token"
+    assert to_snake_var_name("orderId") == "dc_order_id"
+    assert to_snake_var_name("DC_authToken") == "dc_auth_token"
+    assert to_param_var_name("username") == "dp_username"
+    assert to_param_var_name("DP_firstName") == "dp_first_name"
+    assert to_param_var_name("userID") == "dp_user_id"
+
+    paths = generate_standard_fixtures(tmp_path)
+    cfg = CorrelateConfig.load(
+        overrides={"parameterization": {"csv_filename": "data/user.csv"}}
+    )
+    result = run_pipeline(
+        paths["run1"],
+        paths["run2"],
+        inputs_path=paths["inputs"],
+        config=cfg,
+    )
+    root = etree.fromstring(result.jmx_xml.encode("utf-8"))
+    csv_el = root.find(".//CSVDataSet")
+    assert csv_el is not None
+    assert csv_el.findtext("stringProp[@name='filename']") == "${dp_filepath}/data/user.csv"
+
+    out_dir = tmp_path / "custom_csv_out"
+    written = write_pipeline_outputs(
+        result,
+        out_dir,
+        run1_path=paths["run1"],
+        run2_path=paths["run2"],
+        param_mode=cfg.parameterization.mode,
+        csv_filename=cfg.parameterization.csv_filename,
+    )
+    assert "enhanced script/data/user.csv" in written
+    assert (out_dir / "enhanced script" / "data" / "user.csv").is_file()

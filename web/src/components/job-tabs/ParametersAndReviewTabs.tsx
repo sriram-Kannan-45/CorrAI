@@ -34,7 +34,7 @@ export const ParametersTab = memo(function ParametersTab({
           <div>
             <h2 className="font-semibold text-sm">User Input Variables &amp; Parameterization</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Define variables to replace literal inputs with <code>{"${DP_field}"}</code> via CSV
+              Define variables to replace literal inputs with <code>{"${dp_field}"}</code> via CSV
               Data Set Config (<code>users.csv</code>) or Test Plan User Defined Variables.
             </p>
           </div>
@@ -351,7 +351,7 @@ export const DownloadsTab = memo(function DownloadsTab({
       file: "bundle.zip",
       desc: "Full project folder: enhanced script/ (final.jmx + data/users.csv), recorded script/, & log/",
     },
-    { file: "final.jmx", desc: "enhanced script/final.jmx (STR01, T01_*, DC_*, DP_*)" },
+    { file: "final.jmx", desc: "enhanced script/final.jmx (SCR01, T01_*, dc_*, dp_*)" },
     ...(paramMode !== "udv"
       ? [{ file: "users.csv", desc: "enhanced script/data/users.csv (CSV Data Set)" }]
       : []),

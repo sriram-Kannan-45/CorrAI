@@ -33,6 +33,13 @@ class FilterConfig(BaseModel):
             "*doubleclick.net",
             "*googlesyndication.com",
             "*googleadservices.com",
+            "*adservice.google.com",
+            "*accounts.google.com",
+            "*clients*.google.com",
+            "*safebrowsing.googleapis.com",
+            "*update.googleapis.com",
+            "*gvt1.com",
+            "*gvt2.com",
             "*facebook.net",
             "*connect.facebook.net",
             "*hotjar.com",
@@ -44,7 +51,52 @@ class FilterConfig(BaseModel):
             "*nr-data.net",
             "*sentry.io",
             "*clarity.ms",
+            "*bat.bing.com",
             "*prod.do.dsp.mp.microsoft.com",
+            "*events.data.microsoft.com",
+            "*edge.microsoft.com",
+            "*smartscreen.microsoft.com",
+            "*telemetry.mozilla.org",
+            "*detectportal.firefox.com",
+            "*push.services.mozilla.com",
+            "*fonts.googleapis.com",
+            "*fonts.gstatic.com",
+            "*datadoghq.com",
+            "*cloudflareinsights.com",
+            "*fullstory.com",
+            "*heapanalytics.com",
+            "*pendo.io",
+            "*intercom.io",
+            "*launchdarkly.com",
+            "*cookielaw.org",
+            "*onetrust.com",
+            "*dynatrace.com",
+            "*eum-appdynamics.com",
+            "*bugsnag.com",
+            "*rollbar.com",
+            "*omtrdc.net",
+            "*demdex.net",
+            "*2o7.net",
+            "*digicert.com",
+            "*letsencrypt.org",
+            "ocsp.*",
+            "crl.*",
+            "*ads.linkedin.com",
+            "snap.licdn.com",
+            "*doubleverify.com",
+            "*criteo.com",
+            "*taboola.com",
+            "*outbrain.com",
+            "*adsrvr.org",
+            "*appsflyer.com",
+            "*clevertap.com",
+            "*webengage.com",
+            "*moengage.com",
+            "*useinsider.com",
+            "*quantummetric.com",
+            "*go-mpulse.net",
+            "*akstat.io",
+            "*analytics.tiktok.com",
         ]
     )
     exclude_extensions: list[str] = Field(
@@ -58,6 +110,10 @@ class FilterConfig(BaseModel):
             "gif",
             "svg",
             "ico",
+            "cur",
+            "bmp",
+            "tif",
+            "tiff",
             "woff",
             "woff2",
             "ttf",
@@ -68,15 +124,39 @@ class FilterConfig(BaseModel):
             "avif",
             "mp4",
             "webm",
+            "mp3",
+            "wav",
+            "ogg",
+            "flv",
+            "swf",
+            "wasm",
+            "webmanifest",
+            "gz",
+            "br",
         ]
     )
+    exclude_methods: list[str] = Field(default_factory=lambda: ["OPTIONS"])
     exclude_url_regex: list[str] = Field(
-        default_factory=lambda: ["gs_ri=chrome-ext-ansg"]
+        default_factory=lambda: [
+            "gs_ri=chrome-ext-ansg",
+            r"/favicon\.ico(?:$|\?)",
+            r"\.map(?:$|\?)",
+            r"facebook\.com/(?:tr|plugins/)(?:$|\?|/)",
+            r"t\.co/i/adsct",
+        ]
     )
     exclude_content_types: list[str] = Field(
         default_factory=lambda: [
             "image/*",
             "font/*",
+            "video/*",
+            "audio/*",
+            "application/font-*",
+            "application/x-font-*",
+            "application/wasm",
+            "application/manifest+json",
+            "application/ocsp-response",
+            "text/cache-manifest",
             "text/css",
             "application/javascript",
             "text/javascript",
@@ -123,6 +203,45 @@ class CorrelationSettings(BaseModel):
     mask_sensitive: bool = True
     mask_prefix_chars: int = Field(default=3, ge=0)
     check_encodings: list[str] = Field(default_factory=lambda: ["raw", "url", "html"])
+    detect_same_value_tokens: bool = True
+    detect_same_value_dates: bool = True
+    dynamic_field_patterns: list[str] = Field(
+        default_factory=lambda: [
+            "token",
+            "csrf",
+            "xsrf",
+            "nonce",
+            "session",
+            "sess",
+            "auth",
+            "jwt",
+            "bearer",
+            "secret",
+            "sig",
+            "signature",
+            "hash",
+            "salt",
+            "ticket",
+            "viewstate",
+            "requestverificationtoken",
+            "antiforgery",
+            "apikey",
+            "api_key",
+            "otp",
+            "challenge",
+            "verifier",
+            "correlation",
+            "trace",
+            "txn",
+            "build",
+            "etag",
+            "tenant",
+            "guid",
+            "uuid",
+            "timestamp",
+            "date",
+        ]
+    )
 
 
 class GroupingConfig(BaseModel):
@@ -135,9 +254,9 @@ class GroupingConfig(BaseModel):
 class NamingConfig(BaseModel):
     """Naming patterns for JMeter elements."""
 
-    thread_group_name: str = "STR01"
+    thread_group_name: str = "SCR01"
     transaction_pattern: str = "T{nn}_{Action}"
-    sampler_pattern: str = "T{nn}_{seq}_{METHOD}_{path}"
+    sampler_pattern: str = "{tg}_T{nn}_R{seq}_{path}"
     extractor_pattern: str = "EX_{varName}"
     assertion_pattern: str = "AS_{check}"
     csv_pattern: str = "CSV_{file}"

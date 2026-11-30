@@ -293,7 +293,7 @@ def check_readiness(file_path: str | Path, max_file_size_mb: int = 500) -> Readi
                     else:
                         subresult_count += 1
             elif event == "end":
-                if sample_depth == 1 and tag not in SAMPLE_TAGS:
+                if sample_depth >= 1 and tag not in SAMPLE_TAGS:
                     text = elem.text or ""
                     if tag == "responseData":
                         has_response_data_tag = True
@@ -318,6 +318,13 @@ def check_readiness(file_path: str | Path, max_file_size_mb: int = 500) -> Readi
                         has_query_or_sampler_tag = True
                         if text.strip():
                             cur_has_body = True
+                            if tag == "samplerData":
+                                first_tok = text.strip().splitlines()[0].split()
+                                if len(first_tok) >= 2 and first_tok[1].startswith(
+                                    ("http://", "https://")
+                                ):
+                                    has_url_tag = True
+                                    has_nonempty_url = True
                 elif tag in SAMPLE_TAGS:
                     if sample_depth == 1:
                         sample_count += 1

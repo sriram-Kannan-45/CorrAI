@@ -75,12 +75,16 @@ class RuleBasedNamer(Namer):
         )
 
     def name_sampler(self, tx_index_1based: int, seq_1based: int, request: Request) -> str:
+        clean_path = request.path.lstrip("/") or "/"
         return self.config.sampler_pattern.format(
+            tg=self.config.thread_group_name,
+            thread_group=self.config.thread_group_name,
             nn=f"{tx_index_1based:02d}",
             seq=f"{seq_1based:02d}",
             METHOD=request.method.upper(),
             method=request.method.upper(),
-            path=request.path,
+            path=clean_path,
+            raw_path=request.path,
         )
 
     def name_extractor(self, var_name: str) -> str:

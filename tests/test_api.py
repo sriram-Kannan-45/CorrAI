@@ -78,17 +78,17 @@ def test_api_end_to_end_project_job_approve_regenerate_download_delete(tmp_path:
         assert done_job["summary"]["parameters_count"] == 1
         assert done_job["summary"]["transactions_count"] == 2
 
-        # 4. List correlations and verify sensitive masking (DC_csrfToken masked!)
+        # 4. List correlations and verify sensitive masking (dc_csrf_token masked!)
         corrs_resp = client.get(f"/api/jobs/{job_id}/correlations")
         assert corrs_resp.status_code == 200
         corrs = corrs_resp.json()
         by_var = {c["var_name"]: c for c in corrs}
-        assert by_var["DC_csrfToken"]["is_sensitive"] is True
-        assert by_var["DC_csrfToken"]["sample_run1"] == "AB1***"
-        assert "AB12" not in by_var["DC_csrfToken"]["context_snippet"]
+        assert by_var["dc_csrf_token"]["is_sensitive"] is True
+        assert by_var["dc_csrf_token"]["sample_run1"] == "AB1***"
+        assert "AB12" not in by_var["dc_csrf_token"]["context_snippet"]
 
-        # 5. Reject DC_csrfToken and regenerate JMX using approved items only
-        csrf_cid = by_var["DC_csrfToken"]["id"]
+        # 5. Reject dc_csrf_token and regenerate JMX using approved items only
+        csrf_cid = by_var["dc_csrf_token"]["id"]
         patch_resp = client.patch(
             f"/api/jobs/{job_id}/correlations/{csrf_cid}",
             json={"status": "rejected"},
@@ -100,13 +100,13 @@ def test_api_end_to_end_project_job_approve_regenerate_download_delete(tmp_path:
         assert regen_resp.status_code == 200
         assert regen_resp.json()["summary"]["correlations_approved"] == 1
 
-        # Download JMX and confirm only DC_orderId remains correlated
+        # Download JMX and confirm only dc_order_id remains correlated
         jmx_resp = client.get(f"/api/jobs/{job_id}/download/final.jmx")
         assert jmx_resp.status_code == 200
-        assert "${DC_orderId}" in jmx_resp.text
-        assert "${DC_csrfToken}" not in jmx_resp.text
+        assert "${dc_order_id}" in jmx_resp.text
+        assert "${dc_csrf_token}" not in jmx_resp.text
 
-        # Re-approve DC_csrfToken and regenerate
+        # Re-approve dc_csrf_token and regenerate
         assert (
             client.patch(
                 f"/api/jobs/{job_id}/correlations/{csrf_cid}",
@@ -231,9 +231,9 @@ def test_api_suggest_and_promote_parameters_after_run(tmp_path: Path) -> None:
         assert udv_resp.status_code == 200
         assert udv_resp.json()["param_mode"] == "udv"
         jmx = client.get(f"/api/jobs/{job_id}/download/final.jmx").text
-        assert "${DP_username}" in jmx
+        assert "${dp_username}" in jmx
         assert "CSVDataSet" not in jmx
-        assert "DP_username" in jmx
+        assert "dp_username" in jmx
         udv_bundle = client.get(f"/api/jobs/{job_id}/download/bundle.zip")
         with zipfile.ZipFile(BytesIO(udv_bundle.content)) as zf:
             assert "enhanced script/data/users.csv" not in zf.namelist()
@@ -286,16 +286,16 @@ def test_api_full_crud_projects_correlations_parameters_transactions(tmp_path: P
         )
         assert corr_create.status_code == 201
         new_corr = corr_create.json()
-        assert new_corr["var_name"] == "DC_customSession"
+        assert new_corr["var_name"] == "dc_custom_session"
         listed_corrs = client.get(f"/api/jobs/{job_id}/correlations").json()
         assert any(c["id"] == new_corr["id"] for c in listed_corrs)
-        assert "DC_customSession" in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+        assert "dc_custom_session" in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
 
         corr_del = client.delete(f"/api/jobs/{job_id}/correlations/{new_corr['id']}")
         assert corr_del.status_code == 204
         after_del = client.get(f"/api/jobs/{job_id}/correlations").json()
         assert all(c["id"] != new_corr["id"] for c in after_del)
-        assert "DC_customSession" not in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+        assert "dc_custom_session" not in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
 
         # 4. Parameter Delete reverts USER_INPUT diff and clears users.csv
         param_clear = client.put(
@@ -305,7 +305,7 @@ def test_api_full_crud_projects_correlations_parameters_transactions(tmp_path: P
         assert param_clear.status_code == 200
         assert param_clear.json()["summary"]["parameters_count"] == 0
         assert param_clear.json()["users_csv_preview"] == ""
-        assert "${DP_username}" not in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+        assert "${dp_username}" not in client.get(f"/api/jobs/{job_id}/download/final.jmx").text
 
         # 5. Transaction Create -> Rename -> Delete
         tx_add = client.post(f"/api/jobs/{job_id}/transactions", json={"name": "T03_CustomStep"})
@@ -419,3 +419,62 @@ def test_api_recorded_jmx_maps_transactions_and_rejects_invalid_jmx(tmp_path: Pa
         bundle = client.get(f"/api/jobs/{job_id}/download/bundle.zip")
         with zipfile.ZipFile(BytesIO(bundle.content)) as zf:
             assert "recorded script/recorded.jmx" in zf.namelist()
+
+
+def test_api_suggests_and_parameterizes_static_json_base64_credentials(tmp_path: Path) -> None:
+    jtl_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<testResults version="1.2">
+<httpSample t="80" lt="80" ts="1700000000000" s="true" lb="/login" rc="200" rm="OK">
+  <responseHeader class="java.lang.String">HTTP/1.1 200 OK
+Content-Type: application/json
+</responseHeader>
+  <requestHeader class="java.lang.String">Host: api.demo.local
+Content-Type: text/plain;charset=UTF-8
+</requestHeader>
+  <responseData class="java.lang.String">ok</responseData>
+  <method class="java.lang.String">POST</method>
+  <queryString class="java.lang.String"></queryString>
+  <java.net.URL>https://api.demo.local/login</java.net.URL>
+  <samplerData class="java.lang.String">POST https://api.demo.local/login
+
+POST data:
+{"username":"admin","password":"YWRtaW4="}
+
+[no cookies]
+</samplerData>
+</httpSample>
+</testResults>
+"""
+    app = create_app(data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "JSON Creds Demo"}).json()["id"]
+        job_id = client.post(
+            f"/api/projects/{pid}/jobs",
+            files={
+                "run1": ("r1.xml", jtl_xml.encode("utf-8"), "application/xml"),
+                "run2": ("r2.xml", jtl_xml.encode("utf-8"), "application/xml"),
+            },
+        ).json()["id"]
+
+        sug = client.get(f"/api/jobs/{job_id}/suggest-inputs")
+        assert sug.status_code == 200
+        fields = {(s["field"], s["run1_value"], s["run2_value"]) for s in sug.json()}
+        assert ("username", "admin", "admin") in fields
+        assert ("password", "YWRtaW4=", "YWRtaW4=") in fields
+
+        # Save suggested inputs like Wizard Step 3 and run
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/config",
+                json={"user_inputs": sug.json(), "param_mode": "csv"},
+            ).status_code
+            == 200
+        )
+        assert client.post(f"/api/jobs/{job_id}/run").status_code == 200
+        done = _wait_for_job(client, job_id)
+        assert done["summary"]["parameters_count"] == 2
+        jmx = client.get(f"/api/jobs/{job_id}/download/final.jmx").text
+        assert '{"username":"${dp_username}","password":"${dp_password}"}' in jmx
+        csv_txt = client.get(f"/api/jobs/{job_id}/download/users.csv").text
+        assert "dp_username,dp_password" in csv_txt
+        assert "admin,YWRtaW4=" in csv_txt
