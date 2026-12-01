@@ -10,9 +10,7 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Frontend dependencies & build
-web/node_modules/
-web/dist/
+# JMeter plugin build output
 jmeter-plugin/target/
 
 # Local runtime data & uploaded JTL logs (privacy)

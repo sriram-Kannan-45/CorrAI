@@ -4,17 +4,19 @@ import com.correlateiq.jmeter.CorrelateIQRunner.RequestSpec;
 import com.correlateiq.jmeter.CorrelateIQRunner.RunResult;
 import java.awt.BorderLayout;
 import java.awt.Desktop;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.Frame;
+import java.awt.GraphicsEnvironment;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
+import java.awt.Rectangle;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.net.URI;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -28,6 +30,7 @@ import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.JSplitPane;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingWorker;
@@ -67,10 +70,6 @@ public final class CorrelateIQDialog extends JDialog {
             new JCheckBox("Load generated final.jmx directly into JMeter", true);
     private final JTextArea logArea = new JTextArea(10, 62);
     private final JButton inspectBtn = new JButton("Inspect Filters");
-    private final JButton startServerBtn = new JButton("Start Server");
-    private final JButton stopServerBtn = new JButton("Stop Server");
-    private final JButton openUiBtn = new JButton("Open Web UI");
-    private final JLabel serverStatusLabel = new JLabel("Server: Checking...");
     private final JButton runBtn = new JButton("Correlate & Load");
     private final JButton openOutBtn = new JButton("Open Output Folder");
     private final JButton closeBtn = new JButton("Close");
@@ -79,11 +78,24 @@ public final class CorrelateIQDialog extends JDialog {
 
     private CorrelateIQDialog(Frame owner) {
         super(owner, "CorrelateIQ — Auto-Correlate & Parameterize", false);
-        buildUi();
-        pack();
-        setMinimumSize(getSize());
+        Dimension initialSize = computeInitialDialogSize(
+                GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds());
+        buildUi(initialSize);
+        setResizable(true);
+        setMinimumSize(new Dimension(560, 420));
+        setSize(initialSize);
         setLocationRelativeTo(owner);
-        refreshServerStatusAsync();
+    }
+
+    static Dimension computeInitialDialogSize(Rectangle usableBounds) {
+        if (usableBounds == null || usableBounds.width <= 0 || usableBounds.height <= 0) {
+            return new Dimension(860, 680);
+        }
+        int maxW = Math.max(520, usableBounds.width - 40);
+        int maxH = Math.max(420, usableBounds.height - 40);
+        int targetW = Math.min(900, Math.max(680, (int) Math.round(usableBounds.width * 0.68)));
+        int targetH = Math.min(760, Math.max(540, (int) Math.round(usableBounds.height * 0.85)));
+        return new Dimension(Math.min(targetW, maxW), Math.min(targetH, maxH));
     }
 
     public static void showDialog() {
@@ -102,7 +114,7 @@ public final class CorrelateIQDialog extends JDialog {
         return samplers != null && !samplers.isEmpty();
     }
 
-    private void buildUi() {
+    private void buildUi(Dimension initialSize) {
         JPanel root = new JPanel(new BorderLayout(10, 10));
         root.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
@@ -263,41 +275,35 @@ public final class CorrelateIQDialog extends JDialog {
         form.add(autoLoadCheck, c);
         c.gridwidth = 1;
 
-        root.add(form, BorderLayout.NORTH);
+        JPanel formContainer = new JPanel(new BorderLayout());
+        formContainer.add(form, BorderLayout.NORTH);
+        JScrollPane formScroll = new JScrollPane(
+                formContainer,
+                JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+        formScroll.setBorder(BorderFactory.createTitledBorder("Configuration & Filters"));
+        formScroll.getVerticalScrollBar().setUnitIncrement(16);
+        formScroll.getHorizontalScrollBar().setUnitIncrement(16);
+        formScroll.setMinimumSize(new Dimension(300, 180));
 
         logArea.setEditable(false);
+        logArea.setLineWrap(true);
+        logArea.setWrapStyleWord(true);
         logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        JScrollPane scroll = new JScrollPane(logArea);
-        scroll.setBorder(BorderFactory.createTitledBorder("Execution Log"));
-        root.add(scroll, BorderLayout.CENTER);
+        JScrollPane logScroll = new JScrollPane(
+                logArea,
+                JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+        logScroll.setBorder(BorderFactory.createTitledBorder("Execution Log"));
+        logScroll.getVerticalScrollBar().setUnitIncrement(16);
+        logScroll.setMinimumSize(new Dimension(300, 120));
 
-        JPanel southPanel = new JPanel(new BorderLayout(8, 6));
-
-        JPanel serverBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        stopServerBtn.setEnabled(false);
-        openUiBtn.setEnabled(false);
-        startServerBtn.addActionListener(new ActionListener() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                startServerAction();
-            }
-        });
-        stopServerBtn.addActionListener(new ActionListener() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                stopServerAction();
-            }
-        });
-        openUiBtn.addActionListener(new ActionListener() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                openWebUiBrowser();
-            }
-        });
-        serverBar.add(startServerBtn);
-        serverBar.add(stopServerBtn);
-        serverBar.add(openUiBtn);
-        serverBar.add(serverStatusLabel);
+        JSplitPane splitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT, formScroll, logScroll);
+        splitPane.setResizeWeight(0.62);
+        splitPane.setContinuousLayout(true);
+        splitPane.setOneTouchExpandable(true);
+        splitPane.setDividerLocation((int) Math.round(initialSize.height * 0.56));
+        root.add(splitPane, BorderLayout.CENTER);
 
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         openOutBtn.setEnabled(false);
@@ -330,9 +336,7 @@ public final class CorrelateIQDialog extends JDialog {
         actions.add(inspectBtn);
         actions.add(runBtn);
         actions.add(closeBtn);
-        southPanel.add(serverBar, BorderLayout.NORTH);
-        southPanel.add(actions, BorderLayout.SOUTH);
-        root.add(southPanel, BorderLayout.SOUTH);
+        root.add(actions, BorderLayout.SOUTH);
 
         setContentPane(root);
     }
@@ -656,119 +660,6 @@ public final class CorrelateIQDialog extends JDialog {
                     "Generated script saved at:\n" + finalJmx.getAbsolutePath()
                             + "\n\nOpen it via File -> Open. Details: " + ex.getMessage(),
                     "Load Warning", JOptionPane.WARNING_MESSAGE);
-        }
-    }
-
-    private void refreshServerStatusAsync() {
-        SwingWorker<Boolean, Void> checker = new SwingWorker<Boolean, Void>() {
-            @Override
-            protected Boolean doInBackground() {
-                return CorrelateIQRunner.isServerReachable(
-                        CorrelateIQRunner.DEFAULT_SERVER_HOST,
-                        CorrelateIQRunner.DEFAULT_SERVER_PORT);
-            }
-
-            @Override
-            protected void done() {
-                try {
-                    boolean up = get();
-                    updateServerUiState(up);
-                } catch (Exception ex) {
-                    updateServerUiState(false);
-                }
-            }
-        };
-        checker.execute();
-    }
-
-    private void updateServerUiState(boolean reachable) {
-        boolean managed = CorrelateIQRunner.isManagedServerRunning();
-        if (reachable) {
-            String url = CorrelateIQRunner.getServerUrl();
-            serverStatusLabel.setText("Server: Running (" + url + ")");
-            startServerBtn.setEnabled(false);
-            stopServerBtn.setEnabled(managed);
-            openUiBtn.setEnabled(true);
-        } else {
-            serverStatusLabel.setText("Server: Stopped");
-            startServerBtn.setEnabled(true);
-            stopServerBtn.setEnabled(false);
-            openUiBtn.setEnabled(false);
-        }
-    }
-
-    private void startServerAction() {
-        final File exe = resolveExecutableForAction();
-        if (exe == null) {
-            return;
-        }
-        CorrelateIQRunner.savePreferredExecutable(exe);
-        startServerBtn.setEnabled(false);
-        serverStatusLabel.setText("Server: Starting...");
-        appendLog("[Server] Starting CorrelateIQ server at http://"
-                + CorrelateIQRunner.DEFAULT_SERVER_HOST + ":"
-                + CorrelateIQRunner.DEFAULT_SERVER_PORT + "...\n");
-
-        SwingWorker<Boolean, String> worker = new SwingWorker<Boolean, String>() {
-            @Override
-            protected Boolean doInBackground() throws Exception {
-                return CorrelateIQRunner.startServer(
-                        exe,
-                        CorrelateIQRunner.DEFAULT_SERVER_HOST,
-                        CorrelateIQRunner.DEFAULT_SERVER_PORT,
-                        new java.util.function.Consumer<String>() {
-                            @Override
-                            public void accept(String line) {
-                                publish(line);
-                            }
-                        });
-            }
-
-            @Override
-            protected void process(List<String> chunks) {
-                for (String line : chunks) {
-                    appendLog("[Server] " + line + "\n");
-                }
-            }
-
-            @Override
-            protected void done() {
-                try {
-                    boolean ok = get();
-                    updateServerUiState(ok);
-                    if (ok) {
-                        appendLog("[Server] Ready at " + CorrelateIQRunner.getServerUrl() + "\n");
-                        openWebUiBrowser();
-                    }
-                } catch (InterruptedException | ExecutionException ex) {
-                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
-                    appendLog("[Server Error] " + cause.getMessage() + "\n");
-                    updateServerUiState(false);
-                    JOptionPane.showMessageDialog(CorrelateIQDialog.this,
-                            "Failed to start CorrelateIQ server: " + cause.getMessage(),
-                            "Server Start Error", JOptionPane.ERROR_MESSAGE);
-                }
-            }
-        };
-        worker.execute();
-    }
-
-    private void stopServerAction() {
-        CorrelateIQRunner.stopServer();
-        appendLog("[Server] Stopped managed CorrelateIQ server.\n");
-        updateServerUiState(CorrelateIQRunner.isServerReachable(
-                CorrelateIQRunner.DEFAULT_SERVER_HOST,
-                CorrelateIQRunner.DEFAULT_SERVER_PORT));
-    }
-
-    private void openWebUiBrowser() {
-        String url = CorrelateIQRunner.getServerUrl();
-        try {
-            if (Desktop.isDesktopSupported()) {
-                Desktop.getDesktop().browse(new URI(url));
-            }
-        } catch (Exception ex) {
-            appendLog("[Warning] Could not open browser for " + url + ": " + ex.getMessage() + "\n");
         }
     }
 

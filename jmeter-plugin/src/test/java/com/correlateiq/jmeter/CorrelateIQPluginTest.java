@@ -381,28 +381,17 @@ public final class CorrelateIQPluginTest {
         }
         System.out.println("[PASS] Same-day / single-run daily token correlation and custom assertion messages verified in JMeter JAR!");
 
-        // 6. Verify built-in Start/Stop Server lifecycle from CorrelateIQRunner on test port 18765
-        int testPort = 18765;
-        assertTrue(!CorrelateIQRunner.isServerReachable("127.0.0.1", testPort),
-                "Test port " + testPort + " unexpectedly occupied before start");
-        List<String> serverLogs = new ArrayList<String>();
-        try {
-            boolean started = CorrelateIQRunner.startServer(
-                    exePath, "127.0.0.1", testPort, serverLogs::add);
-            assertTrue(started, "Expected CorrelateIQRunner.startServer to return true");
-            assertTrue(CorrelateIQRunner.isManagedServerRunning(),
-                    "Expected managed server process to be alive");
-            assertTrue(CorrelateIQRunner.isServerReachable("127.0.0.1", testPort),
-                    "Expected server health endpoint to be reachable on port " + testPort);
-        } finally {
-            CorrelateIQRunner.stopServer();
-        }
-        Thread.sleep(400L);
-        assertTrue(!CorrelateIQRunner.isManagedServerRunning(),
-                "Expected managed server process to stop");
-        assertTrue(!CorrelateIQRunner.isServerReachable("127.0.0.1", testPort),
-                "Expected port " + testPort + " to close after stopServer()");
-        System.out.println("[PASS] CorrelateIQRunner startServer / health check / stopServer verified!");
+        // 6. Verify responsive scrollable dialog sizing calculation (safe under headless test)
+        java.awt.Dimension laptopSize = CorrelateIQDialog.computeInitialDialogSize(
+                new java.awt.Rectangle(0, 0, 1366, 720));
+        assertTrue(laptopSize.width >= 680 && laptopSize.width <= 1326,
+                "Expected laptop dialog width in range, got " + laptopSize.width);
+        assertTrue(laptopSize.height >= 540 && laptopSize.height <= 680,
+                "Expected laptop dialog height to fit inside taskbar bounds, got " + laptopSize.height);
+        java.awt.Dimension desktopSize = CorrelateIQDialog.computeInitialDialogSize(
+                new java.awt.Rectangle(0, 0, 1920, 1032));
+        assertTrue(desktopSize.width <= 900 && desktopSize.height <= 760,
+                "Expected desktop dialog size to be capped cleanly, got " + desktopSize);
 
         // 7. Verify nested Downloads/CorrAI2-protable/CorrAI2-protable/.venv auto-discovery
         File fakeDownloads = new File(outDir.getParentFile(), "fake_downloads");

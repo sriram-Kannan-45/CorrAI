@@ -1,19 +1,66 @@
 # CorrelateIQ
 
-Offline, deterministic **Apache JMeter JTL-to-JMX** correlation and parameterization studio (Web UI + REST API + CLI).
+Offline, deterministic **Apache JMeter JTL-to-JMX** auto-correlation and parameterization engine, shipped as an Apache JMeter Tools plugin (`dist/correlateiq-jmeter-plugin.jar`) and Python CLI (`correlateiq`).
 
-CorrelateIQ compares **two XML JTL recordings** of the same business flow (`Run 1` and `Run 2`), removes static/third-party noise, aligns concurrent and sequential requests, discovers server-generated dynamic values in earlier responses, validates extractors against both runs, parameterizes user inputs, and builds a clean Apache JMeter 5.6.3 `.jmx` test plan.
+CorrelateIQ compares two XML JTL recordings (or a single Run 1 recording for same-day dynamic tokens), rebuilds full HTTP requests/responses, detects dynamic server-sourced values (`dc_*`) and user inputs (`dp_*`), inserts Regex / JSON extractors, Cookie & Cache managers, Transaction Controllers, Response Assertions, and Constant Timers, and loads the generated `final.jmx` directly inside JMeter.
 
-- **100% Offline & Deterministic:** Zero LLM calls, zero RAG/embeddings, zero external network requests.
-- **Privacy First:** Sensitive tokens, passwords, and `Authorization` values are masked by default in the UI, logs, and HTML/CSV reports.
+## Features
+
+- **100% Offline & Deterministic**: Zero cloud calls or LLMs required.
+- **Native JMeter Tools Plugin**: Open **Tools → CorrelateIQ Auto-Correlate...** directly inside Apache JMeter (`5.6.x`) with a resizable, scrollable UI (`Configuration & Filters` + `Execution Log`) and one-click loading into your active Test Plan.
+- **Dual-Run & Single-Run Modes**: Compare Run 1 vs Run 2 XML JTLs, or provide only Run 1 when working with single/same-day dynamic tokens (`--same-value` / same-value detection).
+- **Smart Traffic Filtering & Inspection**: Preconfigured analytics/CDN/browser telemetry exclusions (`config.default.yaml`) plus **Inspect Filters** (`inspect-filters`) to preview discovered hosts and rule hits before running.
+- **Clean Parameterization**: Mutually exclusive `csv` (`enhanced script/data/users.csv` via `CSVDataSet`) or `udv` (`TestPlan` User Defined Variables) modes.
+- **Structured Outputs**: Writes `enhanced script/final.jmx`, `enhanced script/data/users.csv` (in `csv` mode), `log/run1.xml`, `log/run2.xml`, `report.html`, `report.csv`, and `bundle.zip`.
 
 ---
 
-## 1. Capturing Valid JMeter JTL Files
+## Requirements
 
-CorrelateIQ requires **XML JTL** files recorded with full request/response bodies and headers. CSV JTLs or XML JTLs missing bodies/headers are rejected with guidance.
+- **Python**: `3.11+`
+- **Apache JMeter**: `5.6.3` (or `5.6.x`)
+- **Java JDK**: Java 8+ runtime (only JDK 8+ needed if rebuilding `correlateiq-jmeter-plugin.jar`; compiles with `--release 8`)
 
-Add these lines to JMeter's `bin/user.properties` (or pass via `-J` flags) before recording/running:
+---
+
+## Quick Start
+
+### 1. Install the Python CLI Engine
+
+```powershell
+git clone https://github.com/sriram-Kannan-45/CorrAI.git
+cd CorrAI
+
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e .
+```
+
+*(On Linux/macOS: `source .venv/bin/activate && pip install -e .`)*
+
+### 2. Install the JMeter Plugin JAR
+
+Copy the prebuilt plugin JAR [`dist/correlateiq-jmeter-plugin.jar`](dist/correlateiq-jmeter-plugin.jar) into your Apache JMeter `lib/ext` folder:
+
+```powershell
+Copy-Item .\dist\correlateiq-jmeter-plugin.jar "$env:JMETER_HOME\lib\ext\"
+```
+
+Or on Windows using the helper script (defaults to `C:\Users\user\apache-jmeter-5.6.3`, pass `-JMeterHome` to override):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\jmeter-plugin\install-to-jmeter.ps1 -JMeterHome "C:\path\to\apache-jmeter-5.6.3"
+```
+
+Restart JMeter, then click **Tools → CorrelateIQ Auto-Correlate...**.
+
+> **Portable / Multi-Laptop Note:** Even if you move the project folder to another machine (for example inside `Downloads`, `Desktop`, or another drive), the plugin automatically scans common locations (including nested folders containing `.venv\Scripts\correlateiq.exe`), or lets you select `correlateiq.exe` / `.venv` once via **Browse...** and remembers it in JMeter preferences.
+
+---
+
+## Recording JMeter JTLs for Correlation
+
+CorrelateIQ requires **XML JTL** files containing request/response headers and bodies (`ReadinessMode.FULL`):
 
 ```properties
 jmeter.save.saveservice.output_format=xml
@@ -25,97 +72,73 @@ jmeter.save.saveservice.url=true
 jmeter.save.saveservice.subresults=true
 ```
 
-Verify any JTL file before running:
+---
 
-```bash
-correlateiq check path/to/run1.xml
+## CLI Usage
+
+```powershell
+# 1. Validate XML JTL readiness
+correlateiq check path\to\run1.xml
+
+# 2. Preview discovered hosts and filter impact
+correlateiq inspect-filters --run1 path\to\run1.xml --run2 path\to\run2.xml
+
+# 3. Run full correlation & parameterization pipeline
+correlateiq run --run1 path\to\run1.xml --run2 path\to\run2.xml --out .\out
+
+# 4. Single-run / same-day correlation mode (Run 2 omitted)
+correlateiq run --run1 path\to\run1.xml --same-value --out .\out
 ```
+
+Additional `correlateiq run` options:
+- `--config <path>`: Custom YAML configuration overriding `config.default.yaml`
+- `--inputs <path>`: Optional inputs CSV for known user parameters
+- `--jmx <path>` / `--recorded-jmx <path>`: Optional non-correlated JMX used to map requests into Transaction Controllers
+- `--auto-inputs` / `--no-auto-inputs`: Auto-detect user form/JSON inputs
+- `--same-value` / `--no-same-value`: Detect server-sourced dynamic tokens identical across runs
 
 ---
 
-## 2. Quick Start (Local)
+## Output Directory Layout
 
-### Python + API + UI
-
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# Linux/macOS: source .venv/bin/activate
-
-pip install -e ".[api,dev]"
-cd web && npm install && npm run build && cd ..
-
-correlateiq serve --host 127.0.0.1 --port 8000
-```
-
-Open **http://127.0.0.1:8000** (OpenAPI docs at **http://127.0.0.1:8000/docs**).
-
-### Docker Compose
-
-```bash
-docker compose up --build
-```
-
-Open **http://localhost:8000**.
-
----
-
-## 3. CLI Usage
-
-```bash
-# Check readiness of a JTL file
-correlateiq check fixtures/generated/run1.xml
-
-# Run the full pipeline headlessly
-correlateiq run \
-  --run1 fixtures/generated/run1.xml \
-  --run2 fixtures/generated/run2.xml \
-  --inputs fixtures/generated/inputs.csv \
-  --config config.default.yaml \
-  --out ./out
-```
-
-### Output Folder Structure (`--out` and `bundle.zip`)
+Each run produces:
 
 ```text
 out/
 ├── enhanced script/
-│   ├── final.jmx
+│   ├── final.jmx          # Correlated & parameterized JMeter Test Plan
 │   └── data/
-│       └── users.csv         # generated in csv mode
+│       └── users.csv      # Generated when Param Mode is csv
 ├── log/
-│   ├── run1.xml              # copy of Run 1 input log
-│   └── run2.xml              # copy of Run 2 input log
-├── report.html
-└── report.csv
+│   ├── run1.xml
+│   └── run2.xml
+├── report.html            # Human-readable correlation & alignment report
+├── report.csv
+└── bundle.zip
 ```
 
 ---
 
-## 4. Naming & Parameterization Conventions
+## Development & Building from Source
 
-- **Thread Group:** `SCR01` with threads=`${scr_01_thread}`, loops=`${scr_01_iteration}`, ramp-up=`${dp_rampup}` (each initialized to `1` in `TestPlan` User Defined Variables), plus `dp_filepath=${__BeanShell(import org.apache.jmeter.services.FileServer; FileServer.getFileServer().getBaseDir();)}`.
-- **Transaction Controllers:** `T01_<Action>`, `T02_<Action>` (`Generate parent sample` enabled).
-- **Samplers:** `SCR01_T01_R01_<path>` (for example, `SCR01_T01_R01_api/demo`).
-- **Correlation Variables (`dc_`):** `${dc_csrf_token}`, `${dc_order_id}`, etc. (all lowercase snake_case; extractors named `EX_dc_<var>`).
-- **Parameterization Variables (`dp_`):** `${dp_username}`, `${dp_password}`, etc. (all lowercase snake_case).
-  - **CSV Mode (`csv`, default):** `dp_*` values live strictly in `enhanced script/data/users.csv` (or the configured CSV path) via `CSVDataSet` (`filename="${dp_filepath}/data/users.csv"`), **not** in `TestPlan` User Defined Variables.
-  - **UDV Mode (`udv`):** `dp_*` values live strictly in `TestPlan` User Defined Variables; `CSVDataSet` and `users.csv` are omitted.
+Install development dependencies and run all Python checks:
 
----
-
-## 5. Development & Tests
-
-```bash
+```powershell
+pip install -e ".[dev]"
 pytest -v
-ruff check correlateiq api fixtures tests
-mypy correlateiq api fixtures tests
-cd web && npm test
+ruff check correlateiq fixtures tests
+mypy --explicit-package-bases correlateiq fixtures tests
+```
+
+Rebuild and verify the JMeter plugin JAR against Apache JMeter:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\jmeter-plugin\build-jar.ps1 -JMeterHome "C:\path\to\apache-jmeter-5.6.3"
+powershell -ExecutionPolicy Bypass -File .\jmeter-plugin\install-to-jmeter.ps1 -JMeterHome "C:\path\to\apache-jmeter-5.6.3"
 ```
 
 ---
 
-## 6. Known Limitations
+## License
 
-- **Client-side cryptography / HMAC / signatures:** Values computed by client-side JavaScript (nonces, HMAC signatures, encrypted payloads) that do not appear in any earlier server response are flagged as `CLIENT_GENERATED` or `UNKNOWN` under **Needs Review** for manual handling.
-- **Pre-load verification required:** Always open the generated `final.jmx` in Apache JMeter and run **1 thread / 1 iteration** first to confirm all extractors, assertions, and session flows succeed against your target environment before scaling load.
+Released under the [MIT License](LICENSE).

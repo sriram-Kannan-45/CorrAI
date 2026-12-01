@@ -5,18 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from fastapi.testclient import TestClient
 from lxml import etree
 from typer.testing import CliRunner
 
-from api.main import create_app
 from correlateiq.cli import app as cli_app
 from correlateiq.config import CorrelateConfig, FilterConfig
 from correlateiq.filters import filter_requests
 from correlateiq.model import BodyType, CorrelationStatus, Request
-from correlateiq.pipeline import run_pipeline
+from correlateiq.pipeline import inspect_filters_for_runs, run_pipeline
 from fixtures.generator import _http_sample_xml, _wrap_test_results
-from tests.test_api import _wait_for_job
 
 
 def _build_comprehensive_same_day_jtl(ts_offset: int = 0) -> str:
@@ -303,43 +300,27 @@ def test_cli_single_run_and_no_same_value_flag(tmp_path: Path) -> None:
     assert "DAILY_CSRF_91" in jmx_off
 
 
-def test_api_single_run_upload_and_same_value_toggle(tmp_path: Path) -> None:
-    jtl_bytes = _build_comprehensive_same_day_jtl(0).encode("utf-8")
-    app = create_app(data_dir=tmp_path / "data")
-    with TestClient(app) as client:
-        pid = client.post("/api/projects", json={"name": "Same-Day Project"}).json()["id"]
+def test_single_run_pipeline_and_same_value_toggle(tmp_path: Path) -> None:
+    p1 = tmp_path / "same_day.xml"
+    p1.write_text(_build_comprehensive_same_day_jtl(0), encoding="utf-8")
 
-        # Upload ONLY run1 (run2 omitted)
-        resp = client.post(
-            f"/api/projects/{pid}/jobs",
-            files={"run1": ("same_day.xml", jtl_bytes, "application/xml")},
-        )
-        assert resp.status_code == 201
-        job_id = resp.json()["id"]
-        assert resp.json()["mode"] == "FULL"
+    res_on = run_pipeline(p1)
+    approved_on = [c for c in res_on.correlations if c.status == CorrelationStatus.APPROVED]
+    assert len(approved_on) >= 8
+    assert "Bearer ${dc_access_token}" in res_on.jmx_xml
+    assert "DAILY_CSRF_91" not in res_on.jmx_xml
 
-        assert client.post(f"/api/jobs/{job_id}/run").status_code == 200
-        done = _wait_for_job(client, job_id)
-        assert done["summary"]["correlations_approved"] >= 8
-        jmx = client.get(f"/api/jobs/{job_id}/download/final.jmx").text
-        assert "Bearer ${dc_access_token}" in jmx
-        assert "DAILY_CSRF_91" not in jmx
-
-        # Verify disabling detect_same_value_tokens skips same-value correlations
-        job2_id = client.post(
-            f"/api/projects/{pid}/jobs",
-            files={"run1": ("same_day.xml", jtl_bytes, "application/xml")},
-        ).json()["id"]
-        assert (
-            client.post(
-                f"/api/jobs/{job2_id}/config",
-                json={"detect_same_value_tokens": False, "detect_same_value_dates": False},
-            ).status_code
-            == 200
-        )
-        assert client.post(f"/api/jobs/{job2_id}/run").status_code == 200
-        done2 = _wait_for_job(client, job2_id)
-        assert done2["summary"]["correlations_approved"] == 0
+    cfg_off = CorrelateConfig.load(
+        overrides={
+            "correlation": {
+                "detect_same_value_tokens": False,
+                "detect_same_value_dates": False,
+            }
+        }
+    )
+    res_off = run_pipeline(p1, config=cfg_off)
+    approved_off = [c for c in res_off.correlations if c.status == CorrelationStatus.APPROVED]
+    assert len(approved_off) == 0
 
 
 def test_config_disable_same_value_tokens_programmatically(tmp_path: Path) -> None:
@@ -603,38 +584,22 @@ def test_restored_run1_indices_restores_matching_run2_and_settings_parsed_endpoi
     assert restored.alignment.unmatched_run1 == []
     assert restored.alignment.unmatched_run2 == []
 
-    # Also test POST /api/jobs/{job_id}/filters/preview & GET /api/settings/parsed
-    app = create_app(data_dir=tmp_path / "data_preview")
-    with TestClient(app) as client:
-        s_resp = client.get("/api/settings/parsed")
-        assert s_resp.status_code == 200
-        assert "OPTIONS" in s_resp.json()["filters"]["exclude_methods"]
+    # Also test inspect_filters_for_runs directly and config filter defaults
+    default_cfg = CorrelateConfig.load()
+    assert "OPTIONS" in default_cfg.filters.exclude_methods
 
-        pid = client.post("/api/projects", json={"name": "Filter Preview"}).json()["id"]
-        job_id = client.post(
-            f"/api/projects/{pid}/jobs",
-            files={
-                "run1": ("f1.xml", p1.read_bytes(), "application/xml"),
-                "run2": ("f2.xml", p2.read_bytes(), "application/xml"),
-            },
-        ).json()["id"]
+    pv_data = inspect_filters_for_runs(p1, p2, config=default_cfg)
+    assert pv_data["total_run1"] == 2
+    assert pv_data["kept_run1"] == 1
+    assert pv_data["filtered_run1"] == 1
+    assert pv_data["alignment_passed"] is True
+    assert pv_data["hosts"][0]["host"] == "app.example.local"
 
-        pv = client.post(f"/api/jobs/{job_id}/filters/preview", json={})
-        assert pv.status_code == 200
-        pv_data = pv.json()
-        assert pv_data["total_run1"] == 2
-        assert pv_data["kept_run1"] == 1
-        assert pv_data["filtered_run1"] == 1
-        assert pv_data["alignment_passed"] is True
-        assert pv_data["hosts"][0]["host"] == "app.example.local"
-
-        # Restricting exclude_extensions=[] keeps /static/boot.js
-        pv2 = client.post(
-            f"/api/jobs/{job_id}/filters/preview",
-            json={"exclude_extensions": [], "exclude_content_types": []},
-        )
-        assert pv2.status_code == 200
-        assert pv2.json()["kept_run1"] == 2
+    no_static_cfg = CorrelateConfig.load(
+        overrides={"filters": {"exclude_extensions": [], "exclude_content_types": []}}
+    )
+    pv2 = inspect_filters_for_runs(p1, p2, config=no_static_cfg)
+    assert pv2["kept_run1"] == 2
 
 
 def test_https_dp_port_443_options_filtered_multi_regex_comment_and_cli_inspect(

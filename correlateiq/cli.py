@@ -168,21 +168,5 @@ def inspect_filters_cmd(
         )
 
 
-@app.command("serve")
-def serve_cmd(
-    host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port", help="Bind port.")] = 8000,
-) -> None:
-    """Start the FastAPI backend and UI server."""
-    import sys
-
-    import uvicorn
-
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    uvicorn.run("api.main:app", host=host, port=port, reload=False)
-
-
 if __name__ == "__main__":
     app()

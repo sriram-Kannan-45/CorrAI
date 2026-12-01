@@ -4,15 +4,12 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.prefs.Preferences;
 
@@ -24,13 +21,6 @@ public final class CorrelateIQRunner {
     private static final String PREF_EXE_KEY = "correlateiq_exe_path";
     private static final Preferences PREFS =
             Preferences.userNodeForPackage(CorrelateIQRunner.class);
-    public static final String DEFAULT_SERVER_HOST = "127.0.0.1";
-    public static final int DEFAULT_SERVER_PORT = 8000;
-
-    private static volatile Process serverProcess;
-    private static volatile String activeServerHost = DEFAULT_SERVER_HOST;
-    private static volatile int activeServerPort = DEFAULT_SERVER_PORT;
-    private static volatile boolean shutdownHookRegistered = false;
 
     public static final class RequestSpec {
         public final File executable;
@@ -497,184 +487,6 @@ public final class CorrelateIQRunner {
         } finally {
             if (tempConfig != null && tempConfig.exists()) {
                 tempConfig.delete();
-            }
-        }
-    }
-
-    public static File resolveWorkingDirectory(File executable) {
-        if (executable == null) {
-            return null;
-        }
-        File dir = executable.getAbsoluteFile().getParentFile();
-        for (int depth = 0; depth < 5 && dir != null; depth++) {
-            File cfg = new File(dir, "config.default.yaml");
-            File pyProj = new File(dir, "pyproject.toml");
-            if (cfg.isFile() || pyProj.isFile()) {
-                return dir;
-            }
-            dir = dir.getParentFile();
-        }
-        return null;
-    }
-
-    public static boolean isServerReachable(String host, int port) {
-        String h = (host != null && !host.trim().isEmpty()) ? host.trim() : DEFAULT_SERVER_HOST;
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL("http://" + h + ":" + port + "/api/projects");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(800);
-            conn.setReadTimeout(800);
-            int code = conn.getResponseCode();
-            return code >= 200 && code < 400;
-        } catch (IOException ex) {
-            return false;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
-        }
-    }
-
-    public static boolean isManagedServerRunning() {
-        Process p = serverProcess;
-        return p != null && p.isAlive();
-    }
-
-    public static String getServerUrl() {
-        return "http://" + activeServerHost + ":" + activeServerPort;
-    }
-
-    public static synchronized boolean startServer(
-            File executable,
-            String host,
-            int port,
-            final Consumer<String> lineSink) throws IOException, InterruptedException {
-        if (executable == null || !executable.isFile()) {
-            throw new IOException("CorrelateIQ executable not found: "
-                    + (executable != null ? executable.getAbsolutePath() : "null"));
-        }
-        String bindHost = (host != null && !host.trim().isEmpty())
-                ? host.trim()
-                : DEFAULT_SERVER_HOST;
-        int bindPort = port > 0 ? port : DEFAULT_SERVER_PORT;
-
-        if (isManagedServerRunning() && activeServerPort == bindPort
-                && isServerReachable(bindHost, bindPort)) {
-            if (lineSink != null) {
-                lineSink.accept("[Server] Already running at http://"
-                        + bindHost + ":" + bindPort);
-            }
-            return true;
-        }
-        if (isServerReachable(bindHost, bindPort)) {
-            activeServerHost = bindHost;
-            activeServerPort = bindPort;
-            if (lineSink != null) {
-                lineSink.accept("[Server] Server already reachable at http://"
-                        + bindHost + ":" + bindPort);
-            }
-            return true;
-        }
-
-        // Launch python -m correlateiq.cli serve directly when in a venv so stopServer()
-        // terminates the single uvicorn process cleanly without an orphaned launcher parent.
-        File binDir = executable.getAbsoluteFile().getParentFile();
-        File pythonWin = (binDir != null) ? new File(binDir, "python.exe") : null;
-        File pythonUnix = (binDir != null) ? new File(binDir, "python") : null;
-        File directPython = (pythonWin != null && pythonWin.isFile())
-                ? pythonWin
-                : ((pythonUnix != null && pythonUnix.isFile()) ? pythonUnix : null);
-
-        List<String> cmd = new ArrayList<String>();
-        if (directPython != null) {
-            cmd.add(directPython.getAbsolutePath());
-            cmd.add("-m");
-            cmd.add("correlateiq.cli");
-        } else {
-            cmd.add(executable.getAbsolutePath());
-        }
-        cmd.add("serve");
-        cmd.add("--host");
-        cmd.add(bindHost);
-        cmd.add("--port");
-        cmd.add(String.valueOf(bindPort));
-
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        File workDir = resolveWorkingDirectory(executable);
-        if (workDir != null && workDir.isDirectory()) {
-            pb.directory(workDir);
-        }
-        pb.redirectErrorStream(true);
-        final Process proc = pb.start();
-        serverProcess = proc;
-        activeServerHost = bindHost;
-        activeServerPort = bindPort;
-
-        if (!shutdownHookRegistered) {
-            shutdownHookRegistered = true;
-            Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    stopServer();
-                }
-            }, "CorrelateIQ-Server-Shutdown"));
-        }
-
-        Thread readerThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        if (lineSink != null) {
-                            lineSink.accept(line);
-                        }
-                    }
-                } catch (IOException ignored) {
-                    // stream closed when process stops
-                }
-            }
-        }, "CorrelateIQ-Server-Log");
-        readerThread.setDaemon(true);
-        readerThread.start();
-
-        long deadline = System.currentTimeMillis() + 15000L;
-        while (System.currentTimeMillis() < deadline) {
-            if (isServerReachable(bindHost, bindPort)) {
-                return true;
-            }
-            if (!proc.isAlive()) {
-                throw new IOException("CorrelateIQ server exited unexpectedly (code "
-                        + proc.exitValue() + ").");
-            }
-            Thread.sleep(250L);
-        }
-        if (!proc.isAlive()) {
-            throw new IOException("CorrelateIQ server exited (code " + proc.exitValue() + ").");
-        }
-        throw new IOException("Timed out waiting for CorrelateIQ server at http://"
-                + bindHost + ":" + bindPort);
-    }
-
-    public static synchronized void stopServer() {
-        Process proc = serverProcess;
-        serverProcess = null;
-        if (proc == null) {
-            return;
-        }
-        if (proc.isAlive()) {
-            proc.destroy();
-            try {
-                if (!proc.waitFor(3, TimeUnit.SECONDS)) {
-                    proc.destroyForcibly();
-                    proc.waitFor(2, TimeUnit.SECONDS);
-                }
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                proc.destroyForcibly();
             }
         }
     }

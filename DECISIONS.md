@@ -14,7 +14,7 @@ This document records design choices made during the implementation of Correlate
    - Note on `subresults`: if `subresults=true` was enabled in JMeter, nested `<httpSample>` elements appear when pages load resources or redirect; because a minimal valid flow without embedded resources may have zero subresults, `has_subresults` is reported as diagnostic info rather than blocking `FULL` readiness when bodies and headers are present.
 
 3. **Pure-Python core engine (`correlateiq/`)**
-   - `correlateiq/` depends only on `lxml`, `pydantic`, `rapidfuzz`, `PyYAML`, and `typer` (CLI), with zero web framework or database imports so it can run standalone offline or be embedded by `api/`.
+   - `correlateiq/` depends only on `lxml`, `pydantic`, `rapidfuzz`, `PyYAML`, and `typer` (CLI), with zero web framework or database imports so it runs standalone offline via the CLI or JMeter plugin.
 
 4. **Editable environment isolation**
    - Package metadata in `pyproject.toml` isolates `correlateiq` in `d:\CorrAI2` with `ruff` and `mypy` configured for Python 3.11+.

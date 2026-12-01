@@ -1,18 +1,11 @@
-.PHONY: dev test lint build docker-up
-
-dev:
-	correlateiq serve --host 127.0.0.1 --port 8000
+.PHONY: test lint jar
 
 test:
 	pytest -v
-	cd web && npm test
 
 lint:
-	ruff check correlateiq api fixtures tests
-	mypy correlateiq api fixtures tests
+	ruff check correlateiq fixtures tests
+	mypy correlateiq fixtures tests
 
-build:
-	cd web && npm run build
-
-docker-up:
-	docker compose up --build
+jar:
+	powershell -ExecutionPolicy Bypass -File jmeter-plugin/build-jar.ps1
