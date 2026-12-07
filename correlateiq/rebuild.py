@@ -88,6 +88,23 @@ def _strip_managed_headers(headers: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in MANAGED_HEADERS}
 
 
+def parse_cookie_header(raw_cookie: str) -> list[tuple[str, str]]:
+    """Parse HTTP `Cookie` request header pairs into `(name, value)` tuples."""
+    if not raw_cookie:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for part in raw_cookie.split(";"):
+        item = part.strip()
+        if not item or "=" not in item:
+            continue
+        name, val = item.split("=", 1)
+        name = name.strip()
+        val = val.strip()
+        if name:
+            pairs.append((name, val))
+    return pairs
+
+
 def _extract_content_type(headers: dict[str, str]) -> str:
     raw_ct = _get_header_ci(headers, "Content-Type")
     if not raw_ct:
@@ -214,6 +231,8 @@ def _build_single_request(
     query_params = parse_qsl(parsed.query, keep_blank_values=True)
 
     raw_req_headers = parse_raw_headers(sample.request_header_raw)
+    cookie_header_val = _get_header_ci(raw_req_headers, "Cookie") or sample.cookies
+    cookies_kv = parse_cookie_header(cookie_header_val)
     req_headers = _strip_managed_headers(raw_req_headers)
     body, body_type, form_params = _extract_body_and_type(
         sample, method, parsed.query, raw_req_headers
@@ -247,6 +266,7 @@ def _build_single_request(
         body=body,
         body_type=body_type,
         form_params=form_params,
+        cookies_kv=cookies_kv,
         request_headers=req_headers,
         response_headers=resp_headers,
         response_content_type=resp_ct,
@@ -282,6 +302,45 @@ def _infer_url(sample: Sample) -> str:
             scheme = "https" if host_hdr.endswith(":443") else "http"
             return f"{scheme}://{host_hdr}{sample.label}"
     return ""
+
+
+def build_request_from_sample(
+    sample: Sample,
+    *,
+    run_id: int = 1,
+    index: int = 0,
+    think_time_ms: int = 0,
+) -> Request | None:
+    """Normalize a single live or parsed `Sample` into a `Request` (collapsing nested redirects)."""
+    inferred_url = _infer_url(sample)
+    if not inferred_url:
+        return None
+    norm_sample = (
+        sample
+        if sample.url.strip() == inferred_url
+        else sample.model_copy(update={"url": inferred_url})
+    )
+    non_static_subs = [s for s in norm_sample.subresults if not _is_embedded_static_subresult(s)]
+    redirect_subs = [s for s in non_static_subs if s.rc in REDIRECT_STATUS_CODES]
+    if norm_sample.rc in REDIRECT_STATUS_CODES or redirect_subs:
+        last_hop: Sample = non_static_subs[-1] if non_static_subs else norm_sample
+        redirect_count = len(redirect_subs) + (
+            1 if norm_sample.rc in REDIRECT_STATUS_CODES else 0
+        )
+        return _build_single_request(
+            norm_sample,
+            run_id=run_id,
+            index=index,
+            think_time_ms=think_time_ms,
+            final_hop=last_hop if last_hop is not norm_sample else None,
+            redirect_count=max(1, redirect_count),
+        )
+    return _build_single_request(
+        norm_sample,
+        run_id=run_id,
+        index=index,
+        think_time_ms=think_time_ms,
+    )
 
 
 def _flatten_http_samples(samples: list[Sample]) -> list[Sample]:

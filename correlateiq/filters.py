@@ -134,6 +134,81 @@ def _effective_url(req: Request) -> str:
     return path_q
 
 
+def evaluate_filter_rule(
+    req: Request,
+    config: FilterConfig,
+    *,
+    compiled_regexes: list[tuple[str, re.Pattern[str]]] | None = None,
+    active_include_hosts: list[str] | None = None,
+    excluded_methods: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """Return `(rule, reason)` if `req` should be filtered out, or `None` if kept."""
+    inc_hosts = (
+        active_include_hosts
+        if active_include_hosts is not None
+        else [h for h in config.include_hosts if h.strip()]
+    )
+    exc_methods = (
+        excluded_methods
+        if excluded_methods is not None
+        else {m.strip().upper() for m in config.exclude_methods if m.strip()}
+    )
+    regexes = (
+        compiled_regexes
+        if compiled_regexes is not None
+        else _compile_url_patterns(config.exclude_url_regex)
+    )
+
+    target_url = _effective_url(req)
+    if (
+        inc_hosts
+        and _match_host_globs(req.host, inc_hosts, port=req.port, url=target_url) is None
+    ):
+        return (
+            "include_hosts",
+            f"Host '{req.host}' is not in include_hosts allowlist.",
+        )
+
+    method_u = req.method.strip().upper()
+    if exc_methods and method_u in exc_methods:
+        return (
+            f"exclude_methods:{method_u}",
+            f"HTTP method '{method_u}' matched exclude_methods.",
+        )
+
+    matched_host = _match_host_globs(
+        req.host, config.exclude_hosts, port=req.port, url=target_url
+    )
+    if matched_host is not None:
+        return (
+            f"exclude_hosts:{matched_host}",
+            f"Host '{req.host}' matched third-party exclude rule '{matched_host}'.",
+        )
+
+    matched_ext = _match_extension(req.path, config.exclude_extensions)
+    if matched_ext is not None:
+        return (
+            f"exclude_extensions:.{matched_ext}",
+            f"Path '{req.path}' has excluded static extension '.{matched_ext}'.",
+        )
+
+    for raw_rx, rx in regexes:
+        if rx.search(target_url) or rx.search(req.path):
+            return (
+                f"exclude_url_regex:{raw_rx}",
+                f"URL matched exclude_url_regex '{raw_rx}'.",
+            )
+
+    matched_ct = _match_content_type(req.response_content_type, config.exclude_content_types)
+    if matched_ct is not None:
+        return (
+            f"exclude_content_types:{matched_ct}",
+            f"Response Content-Type '{req.response_content_type}' matched '{matched_ct}'.",
+        )
+
+    return None
+
+
 def filter_requests(
     requests: list[Request],
     config: FilterConfig,
@@ -153,85 +228,16 @@ def filter_requests(
     excluded_methods = {m.strip().upper() for m in config.exclude_methods if m.strip()}
 
     for req in requests:
-        target_url = _effective_url(req)
-        if (
-            active_include_hosts
-            and _match_host_globs(
-                req.host, active_include_hosts, port=req.port, url=target_url
-            )
-            is None
-        ):
-            removed.append(
-                FilteredRequest(
-                    request=req,
-                    rule="include_hosts",
-                    reason=f"Host '{req.host}' is not in include_hosts allowlist.",
-                )
-            )
-            continue
-
-        method_u = req.method.strip().upper()
-        if excluded_methods and method_u in excluded_methods:
-            removed.append(
-                FilteredRequest(
-                    request=req,
-                    rule=f"exclude_methods:{method_u}",
-                    reason=f"HTTP method '{method_u}' matched exclude_methods.",
-                )
-            )
-            continue
-
-        matched_host = _match_host_globs(
-            req.host, config.exclude_hosts, port=req.port, url=target_url
+        hit = evaluate_filter_rule(
+            req,
+            config,
+            compiled_regexes=compiled_regexes,
+            active_include_hosts=active_include_hosts,
+            excluded_methods=excluded_methods,
         )
-        if matched_host is not None:
-            removed.append(
-                FilteredRequest(
-                    request=req,
-                    rule=f"exclude_hosts:{matched_host}",
-                    reason=f"Host '{req.host}' matched third-party exclude rule '{matched_host}'.",
-                )
-            )
-            continue
-
-        matched_ext = _match_extension(req.path, config.exclude_extensions)
-        if matched_ext is not None:
-            removed.append(
-                FilteredRequest(
-                    request=req,
-                    rule=f"exclude_extensions:.{matched_ext}",
-                    reason=f"Path '{req.path}' has excluded static extension '.{matched_ext}'.",
-                )
-            )
-            continue
-
-        matched_rx: str | None = None
-        for raw_rx, rx in compiled_regexes:
-            if rx.search(target_url) or rx.search(req.path):
-                matched_rx = raw_rx
-                break
-        if matched_rx is not None:
-            removed.append(
-                FilteredRequest(
-                    request=req,
-                    rule=f"exclude_url_regex:{matched_rx}",
-                    reason=f"URL matched exclude_url_regex '{matched_rx}'.",
-                )
-            )
-            continue
-
-        matched_ct = _match_content_type(req.response_content_type, config.exclude_content_types)
-        if matched_ct is not None:
-            removed.append(
-                FilteredRequest(
-                    request=req,
-                    rule=f"exclude_content_types:{matched_ct}",
-                    reason=(
-                        f"Response Content-Type '{req.response_content_type}' matched "
-                        f"'{matched_ct}'."
-                    ),
-                )
-            )
+        if hit is not None:
+            rule, reason = hit
+            removed.append(FilteredRequest(request=req, rule=rule, reason=reason))
             continue
 
         kept.append(req)

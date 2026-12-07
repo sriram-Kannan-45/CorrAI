@@ -98,6 +98,7 @@ class Request(BaseModel):
     body: str = ""
     body_type: BodyType = BodyType.NONE
     form_params: list[tuple[str, str]] = Field(default_factory=list)
+    cookies_kv: list[tuple[str, str]] = Field(default_factory=list)
     request_headers: dict[str, str] = Field(default_factory=dict)
     response_headers: dict[str, str] = Field(default_factory=dict)
     response_content_type: str = ""
@@ -188,6 +189,7 @@ class ExtractorType(StrEnum):
     JSON = "JSONPostProcessor"
     REGEX = "RegexExtractor"
     CSS = "HtmlExtractor"
+    BOUNDARY = "BoundaryExtractor"
 
 
 class CorrelationStatus(StrEnum):
@@ -208,6 +210,10 @@ class Correlation(BaseModel):
     source_request_label: str = ""
     extractor_type: ExtractorType | None = None
     expression: str = ""
+    css_attribute: str = ""
+    left_boundary: str = ""
+    right_boundary: str = ""
+    scope_all_subsamples: bool = False
     match_number: int = 1
     match_count_run1: int | None = None
     match_count_run2: int | None = None

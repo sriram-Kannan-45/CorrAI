@@ -196,6 +196,15 @@ correlation:
     - correlation
     - trace
     - txn
+    - transaction
+    - booking
+    - reservation
+    - pnr
+    - order
+    - invoice
+    - payment
+    - reference
+    - confirmation
     - build
     - etag
     - tenant
@@ -203,6 +212,15 @@ correlation:
     - uuid
     - timestamp
     - date
+
+realtime:
+  enabled: true
+  prefer_css_and_boundary: true
+  detect_client_functions: true
+  correlate_cookies: true
+  max_indexed_responses: 1000
+  max_response_bytes: 2097152
+  min_confidence: 0.80
 
 grouping:
   new_tx_on_html: true

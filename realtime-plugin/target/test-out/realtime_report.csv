@@ -1,0 +1,4 @@
+variable,type,source_request,extractor,sample_run1,sample_run2,requests_using,confidence,status,reason
+dc_csrf_token,correlation,[0] 01_GET_Login,HtmlExtractor: input[name='csrf_token'],rt_***,rt_***,"1,3",0.97,approved,"Real-time match in earlier response [0] GET /login (html_input, raw)"
+dc_booking_ref,correlation,[1] 02_POST_Login,JSONPostProcessor: $.bookingRef,BK-778899,BK-778899,"2,3",0.98,approved,"Real-time match in earlier response [1] POST /api/login (json, raw)"
+dc_session_token,correlation,[1] 02_POST_Login,JSONPostProcessor: $.sessionToken,eyJ***,eyJ***,2,0.98,approved,"Real-time match in earlier response [1] POST /api/login (json, raw)"

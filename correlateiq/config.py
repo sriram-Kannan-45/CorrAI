@@ -233,6 +233,15 @@ class CorrelationSettings(BaseModel):
             "correlation",
             "trace",
             "txn",
+            "transaction",
+            "booking",
+            "reservation",
+            "pnr",
+            "order",
+            "invoice",
+            "payment",
+            "reference",
+            "confirmation",
             "build",
             "etag",
             "tenant",
@@ -242,6 +251,18 @@ class CorrelationSettings(BaseModel):
             "date",
         ]
     )
+
+
+class RealtimeConfig(BaseModel):
+    """Settings governing real-time recording correlation behavior."""
+
+    enabled: bool = True
+    prefer_css_and_boundary: bool = True
+    detect_client_functions: bool = True
+    correlate_cookies: bool = True
+    max_indexed_responses: int = Field(default=1000, ge=10)
+    max_response_bytes: int = Field(default=2 * 1024 * 1024, ge=4096)
+    min_confidence: float = Field(default=0.80, ge=0.0, le=1.0)
 
 
 class GroupingConfig(BaseModel):
@@ -302,6 +323,7 @@ class CorrelateConfig(BaseModel):
     alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
     diff: DiffConfig = Field(default_factory=DiffConfig)
     correlation: CorrelationSettings = Field(default_factory=CorrelationSettings)
+    realtime: RealtimeConfig = Field(default_factory=RealtimeConfig)
     grouping: GroupingConfig = Field(default_factory=GroupingConfig)
     naming: NamingConfig = Field(default_factory=NamingConfig)
     parameterization: ParameterizationConfig = Field(default_factory=ParameterizationConfig)

@@ -449,6 +449,8 @@ def build_regex_extractor(corr: Correlation, namer: Namer) -> etree._Element:
     _string_prop(ex, "TestPlan.comments", _build_extractor_comment(corr, "Regex Extractor"))
     use_headers = "true" if corr.scope_target == "headers" else "false"
     _string_prop(ex, "RegexExtractor.useHeaders", use_headers)
+    if corr.scope_all_subsamples:
+        _string_prop(ex, "Sample.scope", "all")
     _string_prop(ex, "RegexExtractor.refname", corr.var_name)
     _string_prop(ex, "RegexExtractor.regex", corr.expression)
     _string_prop(ex, "RegexExtractor.template", "$1$")
@@ -467,6 +469,8 @@ def build_json_extractor(corr: Correlation, namer: Namer) -> etree._Element:
         enabled="true",
     )
     _string_prop(ex, "TestPlan.comments", _build_extractor_comment(corr, "JSON Extractor"))
+    if corr.scope_all_subsamples:
+        _string_prop(ex, "Sample.scope", "all")
     _string_prop(ex, "JSONPostProcessor.referenceNames", corr.var_name)
     _string_prop(ex, "JSONPostProcessor.jsonPathExprs", corr.expression)
     _string_prop(ex, "JSONPostProcessor.match_numbers", str(corr.match_number))
@@ -475,6 +479,55 @@ def build_json_extractor(corr: Correlation, namer: Namer) -> etree._Element:
         "JSONPostProcessor.defaultValues",
         corr.default_value or f"NOT_FOUND_{corr.var_name}",
     )
+    return ex
+
+
+def build_css_extractor(corr: Correlation, namer: Namer) -> etree._Element:
+    """Template: `<HtmlExtractor>` (CSS Selector Extractor)."""
+    ex = etree.Element(
+        "HtmlExtractor",
+        guiclass="HtmlExtractorGui",
+        testclass="HtmlExtractor",
+        testname=namer.name_extractor(corr.var_name),
+        enabled="true",
+    )
+    _string_prop(ex, "TestPlan.comments", _build_extractor_comment(corr, "CSS Selector Extractor"))
+    if corr.scope_all_subsamples:
+        _string_prop(ex, "Sample.scope", "all")
+    _string_prop(ex, "HtmlExtractor.refname", corr.var_name)
+    _string_prop(ex, "HtmlExtractor.expr", corr.expression)
+    _string_prop(ex, "HtmlExtractor.attribute", corr.css_attribute)
+    _string_prop(ex, "HtmlExtractor.match_number", str(corr.match_number))
+    _string_prop(ex, "HtmlExtractor.default", corr.default_value or f"NOT_FOUND_{corr.var_name}")
+    _bool_prop(ex, "HtmlExtractor.default_empty_value", False)
+    _string_prop(ex, "HtmlExtractor.extractor_impl", "JSOUP")
+    return ex
+
+
+def build_boundary_extractor(corr: Correlation, namer: Namer) -> etree._Element:
+    """Template: `<BoundaryExtractor>`."""
+    ex = etree.Element(
+        "BoundaryExtractor",
+        guiclass="BoundaryExtractorGui",
+        testclass="BoundaryExtractor",
+        testname=namer.name_extractor(corr.var_name),
+        enabled="true",
+    )
+    _string_prop(ex, "TestPlan.comments", _build_extractor_comment(corr, "Boundary Extractor"))
+    use_headers = "true" if corr.scope_target == "headers" else "false"
+    _string_prop(ex, "BoundaryExtractor.useHeaders", use_headers)
+    if corr.scope_all_subsamples:
+        _string_prop(ex, "Sample.scope", "all")
+    _string_prop(ex, "BoundaryExtractor.refname", corr.var_name)
+    _string_prop(ex, "BoundaryExtractor.lboundary", corr.left_boundary)
+    _string_prop(ex, "BoundaryExtractor.rboundary", corr.right_boundary)
+    _string_prop(ex, "BoundaryExtractor.match_number", str(corr.match_number))
+    _string_prop(
+        ex,
+        "BoundaryExtractor.default",
+        corr.default_value or f"NOT_FOUND_{corr.var_name}",
+    )
+    _bool_prop(ex, "BoundaryExtractor.default_empty_value", False)
     return ex
 
 
@@ -755,6 +808,10 @@ def generate_jmx(
             for corr in corrs_by_source.get(req.index, []):
                 if corr.extractor_type == ExtractorType.JSON:
                     _append_with_tree(sampler_tree, build_json_extractor(corr, active_namer))
+                elif corr.extractor_type == ExtractorType.CSS:
+                    _append_with_tree(sampler_tree, build_css_extractor(corr, active_namer))
+                elif corr.extractor_type == ExtractorType.BOUNDARY:
+                    _append_with_tree(sampler_tree, build_boundary_extractor(corr, active_namer))
                 elif corr.extractor_type == ExtractorType.REGEX:
                     _append_with_tree(sampler_tree, build_regex_extractor(corr, active_namer))
 

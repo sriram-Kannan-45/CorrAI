@@ -8,8 +8,9 @@ Record your JMeter XML JTL files, run **CorrelateIQ** directly from JMeter (**To
 
 ## Key Features
 
-- **Direct JMeter Plugin**: Runs right inside Apache JMeter (`5.6.x`) with a scrollable UI — no extra server or background service to start.
-- **Dual-Run & Single-Run Modes**: Compare **Run 1** vs **Run 2** XML JTLs, or provide only **Run 1** for single-run / same-day token correlation.
+- **Real-Time Auto-Correlation During Recording**: Enable **Tools → CorrAI Real-Time Auto-Correlation...** (or add **Listener → CorrAI Real-Time Auto-Correlator** under **HTTP(S) Test Script Recorder**) to detect dynamic values and inject `JSONPostProcessor`, `HtmlExtractor` (CSS Selector), `BoundaryExtractor`, and `RegexExtractor` + `${dc_*}` replacements live during a single recording session.
+- **Direct JMeter Plugin**: Runs right inside Apache JMeter (`5.6.x`) with scrollable UIs — no manual background service setup required.
+- **Offline Dual-Run & Single-Run Modes**: Compare **Run 1** vs **Run 2** XML JTLs, or provide only **Run 1** for single-run / same-day token correlation.
 - **Filter Preview (`Inspect Filters`)**: Inspect discovered hosts and filter rules before running correlation.
 - **Auto-Correlation (`dc_*`)**: Automatically inserts `RegexExtractor` / `JSONPostProcessor`, HTTP `CookieManager`, `CacheManager`, `TransactionController`, `ResponseAssertion`, and `ConstantTimer`.
 - **Clean Parameterization (`dp_*`)**: Supports `csv` (`enhanced script/data/users.csv` via `CSVDataSet`) or `udv` (`TestPlan` User Defined Variables).
@@ -33,27 +34,39 @@ python -m venv .venv
 
 *(Linux/macOS: `python3 -m venv .venv && ./.venv/bin/python -m pip install -e .`)*
 
-### 2. Copy the Plugin JAR into JMeter
+### 2. Copy the Plugin JARs into JMeter
 
-Copy [`dist/correlateiq-jmeter-plugin.jar`](dist/correlateiq-jmeter-plugin.jar) into your Apache JMeter `lib/ext` folder:
+Copy **both** JARs into your Apache JMeter `lib/ext` folder:
+- [`dist/corrai-realtime-plugin.jar`](dist/corrai-realtime-plugin.jar) — **Real-Time Auto-Correlation** during HTTP(S) recording (`Tools → CorrAI Real-Time Auto-Correlation...`)
+- [`dist/correlateiq-jmeter-plugin.jar`](dist/correlateiq-jmeter-plugin.jar) — **Offline JTL-to-JMX** correlation (`Tools → CorrelateIQ Auto-Correlate...`)
 
 ```powershell
 Copy-Item .\dist\correlateiq-jmeter-plugin.jar "<JMETER_PATH>\lib\ext\" -Force
+Copy-Item .\dist\corrai-realtime-plugin.jar "<JMETER_PATH>\lib\ext\" -Force
 ```
 
-Or run this in PowerShell inside the `CorrAI` folder to **auto-find JMeter on any Windows laptop** and copy it automatically:
+Or run this in PowerShell inside the `CorrAI` folder to **auto-find JMeter on any Windows laptop** and copy both JARs automatically:
 
 ```powershell
-$d=[Environment]::GetFolderPath('Desktop'); $j=(@($env:JMETER_HOME,(Get-Command jmeter -EA 0|%{Split-Path(Split-Path $_.Source -Parent) -Parent}))+(@($HOME,$d,(Join-Path $HOME Downloads),(Join-Path $HOME Desktop),'C:\','D:\','E:\','C:\Program Files','C:\tools')|?{Test-Path $_}|%{Get-ChildItem $_ -Dir -Filter '*jmeter*' -Depth 2 -EA 0|%{$_.FullName}})|?{$_ -and (Test-Path (Join-Path $_ 'lib\ext\ApacheJMeter_core.jar'))}|Select -Unique); if(!$j){throw 'JMeter not found. Set JMETER_HOME and retry.'}; $j|%{Copy-Item 'dist\correlateiq-jmeter-plugin.jar' (Join-Path $_ 'lib\ext\correlateiq-jmeter-plugin.jar') -Force -Verbose}
+$d=[Environment]::GetFolderPath('Desktop'); $j=(@($env:JMETER_HOME,(Get-Command jmeter -EA 0|%{Split-Path(Split-Path $_.Source -Parent) -Parent}))+(@($HOME,$d,(Join-Path $HOME Downloads),(Join-Path $HOME Desktop),'C:\','D:\','E:\','C:\Program Files','C:\tools')|?{Test-Path $_}|%{Get-ChildItem $_ -Dir -Filter '*jmeter*' -Depth 2 -EA 0|%{$_.FullName}})|?{$_ -and (Test-Path (Join-Path $_ 'lib\ext\ApacheJMeter_core.jar'))}|Select -Unique); if(!$j){throw 'JMeter not found. Set JMETER_HOME and retry.'}; $j|%{Copy-Item 'dist\correlateiq-jmeter-plugin.jar' (Join-Path $_ 'lib\ext\correlateiq-jmeter-plugin.jar') -Force -Verbose; Copy-Item 'dist\corrai-realtime-plugin.jar' (Join-Path $_ 'lib\ext\corrai-realtime-plugin.jar') -Force -Verbose}
 ```
 
 ### 3. Run in Apache JMeter
 
-1. Restart **Apache JMeter**.
-2. Open **Tools → CorrelateIQ Auto-Correlate...**.
-3. Select **Run 1 XML JTL** (and **Run 2 XML JTL** if you recorded two runs; leave Run 2 blank for same-day/single-run).
-4. *(Optional)* Click **Inspect Filters** to verify discovered hosts.
-5. Choose **Param Mode** (`csv` or `udv`) and **Output Folder**, then click **Correlate & Load**.
+#### Real-Time Auto-Correlation (One-Click During Recording)
+
+1. Open **Apache JMeter**.
+2. Open **Tools → CorrAI Real-Time Auto-Correlation...** and click **▶ Start** (defaults to proxy port `8888`, or start JMeter's own **HTTP(S) Test Script Recorder** — CorrAI auto-arms automatically).
+3. Perform your workflow normally in a browser configured to proxy through JMeter (`localhost:8888`).
+4. CorrAI analyzes each HTTP request/response live in real time, injects `JSONPostProcessor`, `HtmlExtractor`, `BoundaryExtractor`, or `RegexExtractor` under the source samplers, and replaces hardcoded dynamic values (`${dc_*}` / `${__time(...)}`) directly in the recorded Test Plan.
+5. Click **■ Stop** when done.
+
+#### Offline JTL Mode (Optional)
+
+1. Open **Tools → CorrelateIQ Auto-Correlate...**.
+2. Select **Run 1 XML JTL** (and **Run 2 XML JTL** if you recorded two runs; leave Run 2 blank for same-day/single-run).
+3. *(Optional)* Click **Inspect Filters** to verify discovered hosts.
+4. Choose **Param Mode** (`csv` or `udv`) and **Output Folder**, then click **Correlate & Load**.
 
 CorrelateIQ writes the outputs and loads `enhanced script/final.jmx` directly into JMeter.
 

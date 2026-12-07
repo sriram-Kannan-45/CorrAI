@@ -17,6 +17,7 @@ from correlateiq.pipeline import (
     run_pipeline,
     write_pipeline_outputs,
 )
+from correlateiq.realtime import run_ndjson_worker
 
 app = typer.Typer(
     name="correlateiq",
@@ -166,6 +167,32 @@ def inspect_filters_cmd(
             f"  - {h['host']} [{h['status']}]: kept={h['kept_count']}, "
             f"filtered={h['filtered_count']} ({', '.join(h['methods'])})"
         )
+
+
+@app.command("live-worker")
+def live_worker_cmd(
+    config: Annotated[
+        Path | None, typer.Option("--config", help="Optional YAML config file.")
+    ] = None,
+    same_value: Annotated[
+        bool | None,
+        typer.Option(
+            "--same-value/--no-same-value",
+            help="Enable or disable real-time dynamic correlation.",
+        ),
+    ] = None,
+) -> None:
+    """Start the persistent NDJSON real-time correlation worker for JMeter recording."""
+    cfg = load_config(config)
+    if same_value is not None:
+        cfg = cfg.model_copy(
+            update={
+                "correlation": cfg.correlation.model_copy(
+                    update={"detect_same_value_tokens": same_value}
+                )
+            }
+        )
+    run_ndjson_worker(config=cfg)
 
 
 if __name__ == "__main__":
