@@ -12,6 +12,7 @@ htmlcov/
 
 # JMeter plugin build output
 jmeter-plugin/target/
+realtime-plugin/target/
 
 # Local runtime data & uploaded JTL logs (privacy)
 data/
