@@ -55,7 +55,7 @@ This document records design choices made during the implementation of Correlate
 
 12. **Variable & Element Naming Conventions**
     - Correlation variables carry the lowercase snake_case `dc_` prefix (`dc_csrf_token`, `dc_order_id`), and parameterization variables carry the lowercase snake_case `dp_` prefix (`dp_username`, `dp_password`).
-    - Thread Group is named `SCR01` and parameterizes threads, loops, and ramp-up via `${scr_01_thread}`, `${scr_01_iteration}`, and `${dp_rampup}` (defaulted to `1` in `TestPlan.user_defined_variables`), alongside `dp_filepath` (`${__BeanShell(import org.apache.jmeter.services.FileServer; FileServer.getFileServer().getBaseDir();)}`).
+    - Thread Group is named `SCR01` with plain numeric thread, ramp-up, and loop counts (`1`), without injecting `*_thread`, `*_iteration`, or `dp_rampup` UDVs into `TestPlan.user_defined_variables`; endpoint defaults (`dp_protocol`, `dp_host`, `dp_port`) and `dp_filepath` (`${__BeanShell(import org.apache.jmeter.services.FileServer; FileServer.getFileServer().getBaseDir();)}`) are placed in `TestPlan.user_defined_variables`.
     - Transaction Controllers use `T{nn}_{Action}` (`T01_Login`, `T02_ApiOrder`), and HTTP Samplers use `{tg}_T{nn}_R{seq}_{path}` (`SCR01_T01_R01_api/demo`).
 
 13. **Structured Output Layout (`enhanced script/` and `log/`)**

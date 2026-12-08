@@ -23,6 +23,7 @@ import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JDialog;
 import javax.swing.JFileChooser;
 import javax.swing.JLabel;
@@ -60,21 +61,35 @@ public final class CorrAILiveDialog extends JDialog
             new JSpinner(new SpinnerNumberModel(8888, 1024, 65535, 1));
     private final JLabel statusBadge =
             new JLabel("Auto-Armed \u2014 Start JMeter's HTTP(S) Recorder normally (or click Start)");
-    private final JLabel countersLabel = new JLabel("Kept: 0  |  Filtered: 0  |  Correlations: 0");
+    private final JLabel countersLabel =
+            new JLabel("Kept: 0  |  Filtered: 0  |  Correlations: 0  |  Params: 0");
     private final JCheckBox autoArmCheck =
             new JCheckBox("Auto-correlate when JMeter Recorder starts", true);
     private final JToggleButton settingsToggle = new JToggleButton("\u2699 Settings");
 
     private final JPanel settingsPanel = new JPanel(new GridBagLayout());
-    private final JTextField exeField = new JTextField(34);
-    private final JTextField includeHostsField = new JTextField(20);
-    private final JTextField excludeHostsField = new JTextField(20);
+    private final JTextField exeField = new JTextField(30);
+    private final JTextField includeHostsField = new JTextField(18);
+    private final JTextField excludeHostsField = new JTextField(18);
+    private final JTextField scriptPrefixField = new JTextField("SCR01", 8);
+    private final JTextField txPatternField = new JTextField("{tg}_T{nn}", 14);
+    private final JTextField samplerPatternField = new JTextField("{tg}_T{nn}_R{seq}", 18);
+    private final JComboBox<String> paramModeCombo =
+            new JComboBox<>(new String[] {"csv", "udv"});
+    private final JCheckBox autoParamCheck =
+            new JCheckBox("Auto-parameterize (dp_*, Host Defaults, CSV)", true);
+    private final JCheckBox autoNamingCheck =
+            new JCheckBox("Auto-name ThreadGroup/Tx/Samplers (SCR01 / SCR01_T01_R01)", true);
+    private final JCheckBox removeFilteredCheck =
+            new JCheckBox("Remove filtered noise (.css/.js/3rd-party)", true);
+    private final JCheckBox hideWhileRecordingCheck =
+            new JCheckBox("Hide CorrAI window while recording", true);
     private final JCheckBox detectClientFnsCheck =
-            new JCheckBox("Detect client functions (__UUID / __time)", true);
+            new JCheckBox("Client functions (__UUID / __time)", true);
     private final JCheckBox preferCssBoundaryCheck =
-            new JCheckBox("Prefer CSS / Boundary over Regex", true);
+            new JCheckBox("Prefer CSS / Boundary", true);
     private final JCheckBox correlateCookiesCheck =
-            new JCheckBox("Correlate Cookie / Set-Cookie values", false);
+            new JCheckBox("Correlate Cookies", false);
 
     private final CorrelationTableModel tableModel = new CorrelationTableModel();
     private final JTable table = new JTable(tableModel);
@@ -85,6 +100,7 @@ public final class CorrAILiveDialog extends JDialog
     private final JButton clearButton = new JButton("Clear");
 
     private volatile boolean starting = false;
+    private boolean wasRecordingActive = false;
 
     public static void showSingleton(Window owner) {
         SwingUtilities.invokeLater(
@@ -92,6 +108,8 @@ public final class CorrAILiveDialog extends JDialog
                     if (instance == null || !instance.isDisplayable()) {
                         instance = new CorrAILiveDialog(owner);
                     }
+                    instance.wasRecordingActive =
+                            RealTimeCorrelationController.getInstance().isRecordingActive();
                     if (!RealTimeCorrelationController.getInstance().isRecordingActive()) {
                         instance.portSpinner.setValue(
                                 RealTimeCorrelationController.getInstance()
@@ -226,9 +244,13 @@ public final class CorrAILiveDialog extends JDialog
     }
 
     private void buildSettingsPanel() {
-        settingsPanel.setBorder(BorderFactory.createTitledBorder("Engine & Filter Options (Optional)"));
+        settingsPanel.setBorder(
+                BorderFactory.createTitledBorder(
+                        "Naming Convention, Parameterization & Filter Options (Auto-Saved)"));
+        loadConfigIntoFields(controller.getFilterConfig());
+
         GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(4, 6, 4, 6);
+        gbc.insets = new Insets(3, 6, 3, 6);
         gbc.anchor = GridBagConstraints.WEST;
         gbc.fill = GridBagConstraints.HORIZONTAL;
 
@@ -249,49 +271,161 @@ public final class CorrAILiveDialog extends JDialog
                     }
                 });
 
+        // Row 0: CLI path
         gbc.gridx = 0;
         gbc.gridy = 0;
         gbc.weightx = 0;
         settingsPanel.add(new JLabel("CorrAI CLI:"), gbc);
-
         gbc.gridx = 1;
+        gbc.gridwidth = 4;
         gbc.weightx = 1.0;
         settingsPanel.add(exeField, gbc);
-
-        gbc.gridx = 2;
+        gbc.gridx = 5;
+        gbc.gridwidth = 1;
         gbc.weightx = 0;
         settingsPanel.add(browseExe, gbc);
 
+        // Row 1: Naming & Param mode
         gbc.gridx = 0;
         gbc.gridy = 1;
         gbc.weightx = 0;
-        settingsPanel.add(new JLabel("Include Hosts:"), gbc);
-
+        settingsPanel.add(new JLabel("Script Prefix:"), gbc);
         gbc.gridx = 1;
-        gbc.gridwidth = 2;
-        gbc.weightx = 1.0;
-        settingsPanel.add(includeHostsField, gbc);
+        gbc.weightx = 0.25;
+        settingsPanel.add(scriptPrefixField, gbc);
+        gbc.gridx = 2;
+        gbc.weightx = 0;
+        settingsPanel.add(new JLabel("Tx Pattern:"), gbc);
+        gbc.gridx = 3;
+        gbc.weightx = 0.35;
+        settingsPanel.add(txPatternField, gbc);
+        gbc.gridx = 4;
+        gbc.weightx = 0;
+        settingsPanel.add(new JLabel("Param Mode:"), gbc);
+        gbc.gridx = 5;
+        gbc.weightx = 0.2;
+        settingsPanel.add(paramModeCombo, gbc);
 
+        // Row 2: Sampler Pattern + Hosts
         gbc.gridx = 0;
         gbc.gridy = 2;
+        gbc.weightx = 0;
+        settingsPanel.add(new JLabel("Sampler Pattern:"), gbc);
+        gbc.gridx = 1;
+        gbc.gridwidth = 2;
+        gbc.weightx = 0.5;
+        settingsPanel.add(samplerPatternField, gbc);
+        gbc.gridx = 3;
+        gbc.gridwidth = 1;
+        gbc.weightx = 0;
+        settingsPanel.add(new JLabel("Include Hosts:"), gbc);
+        gbc.gridx = 4;
+        gbc.gridwidth = 2;
+        gbc.weightx = 0.5;
+        settingsPanel.add(includeHostsField, gbc);
+
+        // Row 3: Exclude Hosts + Save Settings
+        gbc.gridx = 0;
+        gbc.gridy = 3;
         gbc.gridwidth = 1;
         gbc.weightx = 0;
         settingsPanel.add(new JLabel("Exclude Hosts:"), gbc);
-
         gbc.gridx = 1;
-        gbc.gridwidth = 2;
+        gbc.gridwidth = 4;
         gbc.weightx = 1.0;
         settingsPanel.add(excludeHostsField, gbc);
+        JButton saveSettingsBtn = new JButton("Save Settings");
+        saveSettingsBtn.addActionListener(
+                e -> {
+                    RealtimeFilterConfig saved = buildConfigFromUi();
+                    controller.setFilterConfig(saved);
+                    JOptionPane.showMessageDialog(
+                            this,
+                            "Settings saved. They will also apply automatically whenever "
+                                    + "JMeter's HTTP(S) Test Script Recorder starts.",
+                            "CorrAI Settings Saved",
+                            JOptionPane.INFORMATION_MESSAGE);
+                });
+        gbc.gridx = 5;
+        gbc.gridwidth = 1;
+        gbc.weightx = 0;
+        settingsPanel.add(saveSettingsBtn, gbc);
 
-        JPanel checkRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
-        checkRow.add(detectClientFnsCheck);
-        checkRow.add(preferCssBoundaryCheck);
-        checkRow.add(correlateCookiesCheck);
+        // Row 4: Toggles row 1
+        JPanel checkRow1 = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        checkRow1.add(hideWhileRecordingCheck);
+        checkRow1.add(autoNamingCheck);
+        checkRow1.add(autoParamCheck);
+        checkRow1.add(removeFilteredCheck);
 
         gbc.gridx = 0;
-        gbc.gridy = 3;
-        gbc.gridwidth = 3;
-        settingsPanel.add(checkRow, gbc);
+        gbc.gridy = 4;
+        gbc.gridwidth = 6;
+        settingsPanel.add(checkRow1, gbc);
+
+        // Row 5: Toggles row 2
+        JPanel checkRow2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        checkRow2.add(detectClientFnsCheck);
+        checkRow2.add(preferCssBoundaryCheck);
+        checkRow2.add(correlateCookiesCheck);
+
+        gbc.gridx = 0;
+        gbc.gridy = 5;
+        gbc.gridwidth = 6;
+        settingsPanel.add(checkRow2, gbc);
+    }
+
+    private void loadConfigIntoFields(RealtimeFilterConfig cfg) {
+        if (cfg == null) {
+            return;
+        }
+        includeHostsField.setText(cfg.includeHosts == null ? "" : cfg.includeHosts);
+        excludeHostsField.setText(cfg.excludeHosts == null ? "" : cfg.excludeHosts);
+        scriptPrefixField.setText(
+                (cfg.scriptPrefix == null || cfg.scriptPrefix.isEmpty()) ? "SCR01" : cfg.scriptPrefix);
+        txPatternField.setText(
+                (cfg.transactionPattern == null || cfg.transactionPattern.isEmpty())
+                        ? "{tg}_T{nn}"
+                        : cfg.transactionPattern);
+        samplerPatternField.setText(
+                (cfg.samplerPattern == null || cfg.samplerPattern.isEmpty())
+                        ? "{tg}_T{nn}_R{seq}"
+                        : cfg.samplerPattern);
+        paramModeCombo.setSelectedItem("udv".equalsIgnoreCase(cfg.paramMode) ? "udv" : "csv");
+        autoParamCheck.setSelected(cfg.autoParameterize);
+        autoNamingCheck.setSelected(cfg.autoNaming);
+        removeFilteredCheck.setSelected(cfg.removeFilteredSamplers);
+        hideWhileRecordingCheck.setSelected(cfg.hideWhileRecording);
+        detectClientFnsCheck.setSelected(cfg.detectClientFunctions);
+        preferCssBoundaryCheck.setSelected(cfg.preferCssAndBoundary);
+        correlateCookiesCheck.setSelected(cfg.correlateCookies);
+    }
+
+    private RealtimeFilterConfig buildConfigFromUi() {
+        RealtimeFilterConfig cfg = new RealtimeFilterConfig();
+        cfg.includeHosts = includeHostsField.getText().trim();
+        cfg.excludeHosts = excludeHostsField.getText().trim();
+        cfg.scriptPrefix =
+                scriptPrefixField.getText().trim().isEmpty()
+                        ? "SCR01"
+                        : scriptPrefixField.getText().trim();
+        cfg.transactionPattern =
+                txPatternField.getText().trim().isEmpty()
+                        ? "{tg}_T{nn}"
+                        : txPatternField.getText().trim();
+        cfg.samplerPattern =
+                samplerPatternField.getText().trim().isEmpty()
+                        ? "{tg}_T{nn}_R{seq}"
+                        : samplerPatternField.getText().trim();
+        cfg.paramMode = String.valueOf(paramModeCombo.getSelectedItem());
+        cfg.autoParameterize = autoParamCheck.isSelected();
+        cfg.autoNaming = autoNamingCheck.isSelected();
+        cfg.removeFilteredSamplers = removeFilteredCheck.isSelected();
+        cfg.hideWhileRecording = hideWhileRecordingCheck.isSelected();
+        cfg.detectClientFunctions = detectClientFnsCheck.isSelected();
+        cfg.preferCssAndBoundary = preferCssBoundaryCheck.isSelected();
+        cfg.correlateCookies = correlateCookiesCheck.isSelected();
+        return cfg;
     }
 
     private void applyComfortableSize() {
@@ -311,12 +445,7 @@ public final class CorrAILiveDialog extends JDialog
         String exeText = exeField.getText().trim();
         File exeFile = exeText.isEmpty() ? null : new File(exeText);
 
-        RealtimeFilterConfig cfg = new RealtimeFilterConfig();
-        cfg.includeHosts = includeHostsField.getText().trim();
-        cfg.excludeHosts = excludeHostsField.getText().trim();
-        cfg.detectClientFunctions = detectClientFnsCheck.isSelected();
-        cfg.preferCssAndBoundary = preferCssBoundaryCheck.isSelected();
-        cfg.correlateCookies = correlateCookiesCheck.isSelected();
+        RealtimeFilterConfig cfg = buildConfigFromUi();
 
         statusBadge.setText("Starting engine & proxy on :" + port + "...");
         statusBadge.setForeground(new Color(180, 110, 0));
@@ -334,8 +463,10 @@ public final class CorrAILiveDialog extends JDialog
             protected void done() {
                 starting = false;
                 setCursor(Cursor.getDefaultCursor());
+                boolean ok = false;
                 try {
                     get();
+                    ok = true;
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                     JOptionPane.showMessageDialog(
@@ -345,6 +476,9 @@ public final class CorrAILiveDialog extends JDialog
                             JOptionPane.ERROR_MESSAGE);
                 }
                 syncFromController();
+                if (ok && cfg.hideWhileRecording) {
+                    setVisible(false);
+                }
             }
         }.execute();
     }
@@ -404,10 +538,14 @@ public final class CorrAILiveDialog extends JDialog
         List<CorrelationSummary> corrs = controller.getCorrelationsSnapshot();
         tableModel.setRows(corrs);
 
+        int paramCount = controller.getParametersSnapshot().size();
         countersLabel.setText(
                 String.format(
-                        "Kept: %d  |  Filtered: %d  |  Correlations: %d",
-                        controller.getKeptCount(), controller.getFilteredCount(), corrs.size()));
+                        "Kept: %d  |  Filtered: %d  |  Correlations: %d  |  Params: %d",
+                        controller.getKeptCount(),
+                        controller.getFilteredCount(),
+                        corrs.size(),
+                        paramCount));
 
         if (starting) {
             statusBadge.setText("Starting engine & proxy...");
@@ -416,6 +554,11 @@ public final class CorrAILiveDialog extends JDialog
             statusBadge.setText(
                     "\u25CF Recording & Correlating on port " + controller.getActiveProxyPort());
             statusBadge.setForeground(new Color(20, 130, 65));
+            if (!wasRecordingActive
+                    && controller.getFilterConfig().hideWhileRecording
+                    && isVisible()) {
+                setVisible(false);
+            }
         } else if (corrs.isEmpty() && controller.getKeptCount() == 0) {
             statusBadge.setText(
                     "Auto-Armed \u2014 Start JMeter's HTTP(S) Recorder normally (or click Start)");
@@ -431,6 +574,7 @@ public final class CorrAILiveDialog extends JDialog
         if (!logs.isEmpty()) {
             logArea.setCaretPosition(logArea.getDocument().getLength());
         }
+        wasRecordingActive = active;
         updateButtonStates();
     }
 

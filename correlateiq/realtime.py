@@ -45,16 +45,32 @@ from correlateiq.model import (
     CorrelationStatus,
     ExtractorType,
     FilteredRequest,
+    Parameter,
     Request,
     Sample,
     ValueLocation,
 )
-from correlateiq.naming import Namer, RuleBasedNamer
+from correlateiq.naming import Namer, RuleBasedNamer, derive_action_from_path
+from correlateiq.parameterize import render_users_csv, to_param_var_name
 from correlateiq.rebuild import build_request_from_sample
 
 _COMMON_HTTP_STATUS_STRINGS = frozenset(
     {"200", "201", "202", "204", "301", "302", "303", "304", "307", "308", "400", "401", "403", "404", "500", "502", "503"}  # noqa: E501
 )
+_TRIVIAL_SHORT_NUMERIC_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{1,4})?$")
+_PLAIN_LOWER_WORD_RE = re.compile(r"^[a-z][a-z_-]{2,24}$")
+
+
+def _is_trivial_realtime_literal(val: str) -> bool:
+    """Reject simple 1-3 char strings and 1-3 digit numbers (never dynamic correlation targets)."""
+    val_s = val.strip()
+    if len(val_s) < 4:
+        return True
+    if val_s.isdigit() and len(val_s) <= 3:
+        return True
+    if _TRIVIAL_SHORT_NUMERIC_RE.fullmatch(val_s):
+        return True
+    return False
 
 _SCRIPT_KV_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -178,7 +194,17 @@ class ReplacementSpec(BaseModel):
     encoded_variants: list[str] = Field(default_factory=list)
     replacement: str
     is_client_function: bool = False
+    is_parameter: bool = False
     reason: str = ""
+
+
+class EndpointDefaultsSpec(BaseModel):
+    """Default endpoint metadata for HTTP Request Defaults & UDVs."""
+
+    protocol: str = ""
+    host: str = ""
+    port: str = ""
+    matches_default: bool = True
 
 
 class SampleAnalysisResponse(BaseModel):
@@ -193,6 +219,11 @@ class SampleAnalysisResponse(BaseModel):
     add_extractors: list[ExtractorSpec] = Field(default_factory=list)
     replacements: list[ReplacementSpec] = Field(default_factory=list)
     correlations: list[Correlation] = Field(default_factory=list)
+    parameters: list[Parameter] = Field(default_factory=list)
+    endpoint_defaults: EndpointDefaultsSpec | None = None
+    sampler_action: str = ""
+    sampler_path_slug: str = ""
+    users_csv: str = ""
     warnings: list[str] = Field(default_factory=list)
     latency_ms: float = 0.0
 
@@ -293,9 +324,12 @@ class ResponseSourceIndex:
 
         def _add_entry(entry: IndexedSourceEntry) -> None:
             val = entry.raw_value
-            if not val or len(val) < 3 or len(val) > 2048:
+            if not val or len(val) > 2048:
                 return
-            if val.strip().lower() in _STATIC_BOILERPLATE_VALUES:
+            val_s = val.strip()
+            if _is_trivial_realtime_literal(val_s):
+                return
+            if val_s.lower() in _STATIC_BOILERPLATE_VALUES:
                 return
             dedup = (entry.structure, entry.json_path or entry.header_name or entry.input_name, val, entry.attr_name)  # noqa: E501
             if dedup in seen_local:
@@ -676,13 +710,13 @@ def _is_high_signal_realtime_match(
     """False-positive guard for single-run real-time correlation."""
     val_s = val.strip()
     val_l = val_s.lower()
+    if _is_trivial_realtime_literal(val_s):
+        return False
     if val_l in {v.lower() for v in config.diff.ignore_values}:
         return False
     if val_l in _STATIC_BOILERPLATE_VALUES:
         return False
-    if val_s in _COMMON_HTTP_STATUS_STRINGS and loc != ValueLocation.PATH:
-        return False
-    if val_s.isdigit() and len(val_s) < 3:
+    if val_s in _COMMON_HTTP_STATUS_STRINGS:
         return False
 
     if (
@@ -692,17 +726,26 @@ def _is_high_signal_realtime_match(
     ):
         return False
 
-    if entry.structure in {"html_input", "header"} or loc == ValueLocation.HEADER:
-        return True
     pats = config.correlation.dynamic_field_patterns
-    if is_dynamic_field_name(field_name, pats):
-        return True
     src_hint = entry.json_path.rsplit(".", 1)[-1] if entry.json_path else entry.input_name
-    if src_hint and is_dynamic_field_name(src_hint, pats):
+
+    if entry.structure == "header" or loc == ValueLocation.HEADER:
+        if _PLAIN_LOWER_WORD_RE.fullmatch(val_s) and not (
+            is_dynamic_field_name(field_name, pats)
+            or (src_hint and is_dynamic_field_name(src_hint, pats))
+            or entry.header_name.lower() in {"authorization", "set-cookie"}
+        ):
+            return False
         return True
-    if has_dynamic_value_shape(val_s, loc, field_name):
+
+    if (
+        is_dynamic_field_name(field_name, pats)
+        or (src_hint and is_dynamic_field_name(src_hint, pats))
+        or has_dynamic_value_shape(val_s, loc, field_name)
+        or is_date_value(val_s) is not None
+    ):
         return True
-    return is_date_value(val_s) is not None
+    return False
 
 
 class RealTimeSession:
@@ -728,6 +771,12 @@ class RealTimeSession:
         self._correlations_by_key: dict[tuple[int, str, str, str], Correlation] = {}
         self._correlations_ordered: list[Correlation] = []
         self._client_fn_by_key: dict[tuple[str, str, str], Correlation] = {}
+        self._parameters_by_key: dict[tuple[str, str], Parameter] = {}
+        self._parameters_ordered: list[Parameter] = []
+        self._used_param_names: set[str] = set()
+        self._default_protocol: str | None = None
+        self._default_host: str | None = None
+        self._default_port: int | None = None
         self._prev_end_ts: int | None = None
         self._raw_sample_counter = 0
 
@@ -736,12 +785,37 @@ class RealTimeSession:
         return list(self._correlations_ordered)
 
     @property
+    def parameters(self) -> list[Parameter]:
+        return list(self._parameters_ordered)
+
+    @property
     def kept_requests(self) -> list[Request]:
         return list(self._kept_requests)
 
     @property
     def filtered_requests(self) -> list[FilteredRequest]:
         return list(self._filtered_requests)
+
+    def _replace_ordered_param(self, updated: Parameter) -> None:
+        for i, item in enumerate(self._parameters_ordered):
+            if item.id == updated.id:
+                self._parameters_ordered[i] = updated
+                return
+
+    @staticmethod
+    def _derive_sampler_slug(working_req: Request) -> str:
+        path = working_req.path or "/"
+        parts: list[str] = []
+        for seg in path.split("/"):
+            if not seg:
+                continue
+            if "${" in seg or seg.isdigit():
+                continue
+            cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", seg).strip("_").lower()
+            if cleaned:
+                parts.append(cleaned)
+        slug = "_".join(parts[:3]) if parts else "home"
+        return slug[:28].strip("_") or "home"
 
     def _next_think_time(self, ts: int) -> int:
         if self._prev_end_ts is None:
@@ -901,13 +975,21 @@ class RealTimeSession:
             seen_req_items.add(dedup_key)
 
             is_dyn_name = is_dynamic_field_name(fname, patterns)
-            min_len = 3 if (is_dyn_name or (loc == ValueLocation.PATH and val_s.isdigit())) else self.config.diff.min_value_length  # noqa: E501
+            min_len = max(4, self.config.diff.min_value_length)
+            trivial_literal = _is_trivial_realtime_literal(val_s)
 
             # 1. Server-sourced lookup across earlier indexed responses (O(1))
-            lookup_hit = self._index.lookup(raw_val, req_idx, encodings)
+            lookup_hit = (
+                None
+                if trivial_literal
+                else self._index.lookup(raw_val, req_idx, encodings)
+            )
             if lookup_hit is not None:
                 entry, matched_enc, enc_val = lookup_hit
-                if len(val_s) < min_len and not is_dyn_name and entry.structure not in {"html_input", "header"}:  # noqa: E501
+                if len(val_s) < min_len and not (
+                    len(val_s) >= 4
+                    and (is_dyn_name or entry.structure in {"html_input", "header"})
+                ):
                     continue
                 if self._is_managed_cookie_only(
                     field_path=fpath, entry=entry, payload=payload
@@ -1114,6 +1196,7 @@ class RealTimeSession:
             # 2. Client-generated function fallback (timestamps, dates, UUIDs)
             if (
                 self.config.realtime.detect_client_functions
+                and not trivial_literal
                 and len(val_s) >= min_len
                 and not fpath.startswith("cookie.")
                 and not (
@@ -1175,10 +1258,104 @@ class RealTimeSession:
                     working_req = _replace_value_in_request(
                         working_req, raw_val, fn_expr, location_hint=loc
                     )
+                    continue
+
+            # 3. User-input parameterization (username, password, search query, email, etc.)
+            if (
+                self.config.realtime.auto_parameterize
+                and not (val_s.isdigit() and len(val_s) <= 3)
+                and loc in {
+                    ValueLocation.QUERY,
+                    ValueLocation.BODY_JSON,
+                    ValueLocation.BODY_FORM,
+                    ValueLocation.BODY_RAW,
+                }
+                and not fpath.startswith("cookie.")
+                and is_likely_user_input_field(fname)
+                and not is_machine_time_or_uuid(val_s, fname)
+            ):
+                base_param = to_param_var_name(fname)
+                p_key = (base_param, raw_val)
+                param = self._parameters_by_key.get(p_key)
+                if param is None:
+                    field_name = _allocate_var_name(base_param, self._used_param_names)
+                    param = Parameter(
+                        id=f"rt_param_{len(self._parameters_ordered)}",
+                        field=field_name,
+                        run1_value=raw_val,
+                        run2_value=raw_val,
+                        used_in_requests=[req_idx],
+                        reason=(
+                            f"Real-time user-input parameter '{fname}' "
+                            f"on [{req_idx}] {req.method} {req.path}."
+                        ),
+                    )
+                    self._parameters_by_key[p_key] = param
+                    self._parameters_ordered.append(param)
+                elif req_idx not in param.used_in_requests:
+                    param = param.model_copy(
+                        update={"used_in_requests": sorted([*param.used_in_requests, req_idx])}
+                    )
+                    self._parameters_by_key[p_key] = param
+                    self._replace_ordered_param(param)
+
+                param_expr = f"${{{param.field}}}"
+                replacements.append(
+                    ReplacementSpec(
+                        correlation_id=param.id,
+                        target_sample_id=payload.sample_id,
+                        location=loc.value,
+                        field_name=fname,
+                        field_path=fpath,
+                        literal_value=raw_val,
+                        encoded_variants=self._build_encoded_variants(raw_val),
+                        replacement=param_expr,
+                        is_parameter=True,
+                        reason=param.reason,
+                    )
+                )
+                working_req = _replace_value_in_request(
+                    working_req, raw_val, param_expr, location_hint=loc
+                )
 
         self._kept_requests[req_idx] = working_req
         # Index current response AFTER correlating its outgoing request so it cannot self-correlate
         self._index.index_response(req, payload.sample_id)
+
+        if self._default_host is None and req.host:
+            self._default_protocol = (req.protocol or "https").lower()
+            self._default_host = req.host
+            if req.port is not None:
+                self._default_port = req.port
+            else:
+                self._default_port = 443 if self._default_protocol == "https" else 80
+
+        matches_default = bool(
+            self._default_host
+            and req.host == self._default_host
+            and (req.protocol or "https").lower() == (self._default_protocol or "https")
+            and (
+                req.port == self._default_port
+                or (
+                    req.port is None
+                    and self._default_port
+                    == (443 if (req.protocol or "https").lower() == "https" else 80)
+                )
+            )
+        )
+        endpoint_defaults = (
+            EndpointDefaultsSpec(
+                protocol=self._default_protocol or "",
+                host=self._default_host or "",
+                port=str(self._default_port) if self._default_port is not None else "",
+                matches_default=matches_default,
+            )
+            if self._default_host
+            else None
+        )
+        sampler_action = derive_action_from_path(working_req.path)
+        sampler_path_slug = self._derive_sampler_slug(working_req)
+        users_csv_str = render_users_csv(self._parameters_ordered)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return SampleAnalysisResponse(
@@ -1187,6 +1364,11 @@ class RealTimeSession:
             add_extractors=add_extractors,
             replacements=replacements,
             correlations=new_or_updated_corrs,
+            parameters=list(self._parameters_ordered),
+            endpoint_defaults=endpoint_defaults,
+            sampler_action=sampler_action,
+            sampler_path_slug=sampler_path_slug,
+            users_csv=users_csv_str,
             warnings=warnings,
             latency_ms=round(elapsed_ms, 3),
         )
@@ -1207,17 +1389,24 @@ class RealTimeSession:
         target.mkdir(parents=True, exist_ok=True)
         html_str = generate_report_html(
             correlations=self._correlations_ordered,
-            parameters=[],
+            parameters=self._parameters_ordered,
             filtered_run1=self._filtered_requests,
             alignment=None,
             config=self.config,
         )
-        csv_str = generate_report_csv(self._correlations_ordered, [], self.config)
+        csv_str = generate_report_csv(
+            self._correlations_ordered, self._parameters_ordered, self.config
+        )
         html_path = target / "realtime_report.html"
         csv_path = target / "realtime_report.csv"
         html_path.write_text(html_str, encoding="utf-8")
         csv_path.write_text(csv_str, encoding="utf-8")
-        return {"report_html": str(html_path), "report_csv": str(csv_path)}
+        paths: dict[str, str] = {"report_html": str(html_path), "report_csv": str(csv_path)}
+        if self._parameters_ordered:
+            users_path = target / "users.csv"
+            users_path.write_text(render_users_csv(self._parameters_ordered), encoding="utf-8")
+            paths["users_csv"] = str(users_path)
+        return paths
 
 
 def run_ndjson_worker(
@@ -1273,6 +1462,7 @@ def run_ndjson_worker(
                         "kept_count": len(session.kept_requests),
                         "filtered_count": len(session.filtered_requests),
                         "correlation_count": len(session.correlations),
+                        "parameter_count": len(session.parameters),
                     }
                 )
             elif cmd == "shutdown":

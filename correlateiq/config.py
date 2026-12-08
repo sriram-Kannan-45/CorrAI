@@ -260,6 +260,13 @@ class RealtimeConfig(BaseModel):
     prefer_css_and_boundary: bool = True
     detect_client_functions: bool = True
     correlate_cookies: bool = True
+    auto_parameterize: bool = True
+    parameterization_mode: str = "csv"  # csv | udv
+    auto_naming: bool = True
+    script_prefix: str = "SCR01"
+    transaction_pattern: str = "{tg}_T{nn}"
+    sampler_pattern: str = "{tg}_T{nn}_R{seq}"
+    remove_filtered_samplers: bool = True
     max_indexed_responses: int = Field(default=1000, ge=10)
     max_response_bytes: int = Field(default=2 * 1024 * 1024, ge=4096)
     min_confidence: float = Field(default=0.80, ge=0.0, le=1.0)

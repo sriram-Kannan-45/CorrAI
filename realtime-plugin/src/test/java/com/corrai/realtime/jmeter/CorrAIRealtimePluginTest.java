@@ -3,12 +3,14 @@ package com.corrai.realtime.jmeter;
 import com.corrai.realtime.jmeter.LiveModels.CorrelationSummary;
 import com.corrai.realtime.jmeter.LiveModels.RealtimeFilterConfig;
 import com.corrai.realtime.jmeter.LiveModels.SampleAnalysisResponse;
+import com.corrai.realtime.jmeter.LiveTreeMutator.LiveSessionState;
 import com.corrai.realtime.jmeter.LiveTreeMutator.MutationRecord;
 import com.corrai.realtime.jmeter.RealTimeCorrelationController.RecordingPlanSetup;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
@@ -17,6 +19,8 @@ import java.util.Map;
 import java.util.ServiceLoader;
 import javax.swing.JMenuItem;
 import javax.swing.tree.TreeNode;
+import org.apache.jmeter.config.CSVDataSet;
+import org.apache.jmeter.config.ConfigTestElement;
 import org.apache.jmeter.control.LoopController;
 import org.apache.jmeter.control.TransactionController;
 import org.apache.jmeter.extractor.HtmlExtractor;
@@ -80,10 +84,8 @@ public final class CorrAIRealtimePluginTest {
                 foundCreator = true;
                 JMenuItem[] tools = mc.getMenuItemsAtLocation(MENU_LOCATION.TOOLS);
                 assertTrue(
-                        tools != null
-                                && tools.length == 1
-                                && "CorrAI Real-Time Auto-Correlation...".equals(tools[0].getText()),
-                        "Unexpected real-time TOOLS menu item");
+                        tools != null && tools.length == 0,
+                        "Expected 0 TOOLS menu items (background-only real-time engine)");
                 assertTrue(
                         mc.getMenuItemsAtLocation(MENU_LOCATION.FILE).length == 0,
                         "Expected 0 FILE menu items");
@@ -390,6 +392,297 @@ public final class CorrAIRealtimePluginTest {
             System.out.println("[PASS] Revert + HTML/CSV report export + live-worker shutdown verified.");
         } finally {
             client.shutdown();
+        }
+
+        // 8. End-to-end live naming convention (SCR01 / SCR01_T01 / SCR01_T01_R01),
+        //    deferred Test Plan UDVs (no *_thread/*_iteration/dp_rampup vars),
+        //    simple 1-3 digit non-correlation, & .jpg/.png/.css asset filtering
+        JMeterTreeModel namedModel = new JMeterTreeModel();
+        JMeterTreeNode namedPlanNode = namedModel.getNodesOfType(TestPlan.class).get(0);
+        ThreadGroup recTg = new ThreadGroup();
+        recTg.setName("Thread Group");
+        recTg.setNumThreads(1);
+        recTg.setRampUp(1);
+        LoopController recLoop = new LoopController();
+        recLoop.setLoops(1);
+        recTg.setSamplerController(recLoop);
+        recTg.setProperty(TestElement.GUI_CLASS, "org.apache.jmeter.threads.gui.ThreadGroupGui");
+        recTg.setProperty(TestElement.TEST_CLASS, ThreadGroup.class.getName());
+        JMeterTreeNode recTgNode = namedModel.addComponent(recTg, namedPlanNode);
+
+        TransactionController tx1 = new TransactionController();
+        tx1.setName("Launch");
+        tx1.setProperty(
+                TestElement.GUI_CLASS, "org.apache.jmeter.control.gui.TransactionControllerGui");
+        tx1.setProperty(TestElement.TEST_CLASS, TransactionController.class.getName());
+        JMeterTreeNode tx1Node = namedModel.addComponent(tx1, recTgNode);
+
+        TransactionController tx2 = new TransactionController();
+        tx2.setName("Login");
+        tx2.setProperty(
+                TestElement.GUI_CLASS, "org.apache.jmeter.control.gui.TransactionControllerGui");
+        tx2.setProperty(TestElement.TEST_CLASS, TransactionController.class.getName());
+        JMeterTreeNode tx2Node = namedModel.addComponent(tx2, recTgNode);
+
+        LiveEngineClient namedClient = new LiveEngineClient(line -> {});
+        try {
+            RealtimeFilterConfig fullCfg = new RealtimeFilterConfig();
+            fullCfg.autoNaming = true;
+            fullCfg.autoParameterize = true;
+            fullCfg.removeFilteredSamplers = true;
+            fullCfg.scriptPrefix = "SCR01";
+            fullCfg.transactionPattern = "{tg}_T{nn}";
+            fullCfg.samplerPattern = "{tg}_T{nn}_R{seq}";
+            fullCfg.paramMode = "csv";
+            fullCfg.csvFilename = "data/users.csv";
+            namedClient.start(exePath, null, fullCfg);
+
+            LiveTreeMutator fullMutator = new LiveTreeMutator();
+            LiveSessionState sessionState = new LiveSessionState();
+            File csvBase = new File(outDir, "named-live-script");
+            csvBase.mkdirs();
+            sessionState.csvBaseDirOverride = csvBase;
+            List<MutationRecord> namedHistory = new ArrayList<>();
+            final SampleAnalysisResponse[] latest = new SampleAnalysisResponse[1];
+            SampleTreeCoordinator namedPairer =
+                    new SampleTreeCoordinator(
+                            (payload, node) -> {
+                                try {
+                                    latest[0] = namedClient.processSample(payload);
+                                } catch (Exception ex) {
+                                    throw new RuntimeException(ex);
+                                }
+                            });
+
+            // 8a: Flow 1 -> /login (includes simple 1, 10, 100 in HTML so we verify they are ignored)
+            HTTPSamplerProxy nS1 =
+                    makeSampler("/login-1", "GET", "shop.example.local", 443, "/login");
+            nS1.setProtocol("https");
+            JMeterTreeNode nN1 = namedModel.addComponent(nS1, tx1Node);
+            HTTPSampleResult nR1 =
+                    makeResult(
+                            "/login-1",
+                            "GET",
+                            "https://shop.example.local/login",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: text/html\n",
+                            "<html><body>"
+                                    + "<input type=\"hidden\" name=\"csrf\" value=\"RT_CSRF_99\"/>"
+                                    + "<input type=\"hidden\" name=\"page\" value=\"1\"/>"
+                                    + "<input type=\"hidden\" name=\"limit\" value=\"10\"/>"
+                                    + "<input type=\"hidden\" name=\"code\" value=\"100\"/>"
+                                    + "</body></html>");
+            namedPairer.onSampleOccurred(namedModel, nR1);
+            namedPairer.onSamplerNodeInserted(namedModel, nN1);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+
+            // 8b: Static .css AND .jpg noise -> must be removed live without bumping R02!
+            HTTPSamplerProxy cssNoise =
+                    makeSampler("/site.css-2", "GET", "shop.example.local", 443, "/site.css");
+            cssNoise.setProtocol("https");
+            JMeterTreeNode cssNode = namedModel.addComponent(cssNoise, tx1Node);
+            HTTPSampleResult cssRes =
+                    makeResult(
+                            "/site.css-2",
+                            "GET",
+                            "https://shop.example.local/site.css",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: text/css\n",
+                            "body{}");
+            namedPairer.onSampleOccurred(namedModel, cssRes);
+            namedPairer.onSamplerNodeInserted(namedModel, cssNode);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+            assertTrue(cssNode.getParent() == null, "Expected static .css sampler removed cleanly");
+
+            HTTPSamplerProxy jpgNoise =
+                    makeSampler("/iphone1.jpg-3", "GET", "shop.example.local", 443, "/iphone1.jpg");
+            jpgNoise.setProtocol("https");
+            JMeterTreeNode jpgNode = namedModel.addComponent(jpgNoise, tx1Node);
+            HTTPSampleResult jpgRes =
+                    makeResult(
+                            "/iphone1.jpg-3",
+                            "GET",
+                            "https://shop.example.local/iphone1.jpg",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: image/jpeg\n",
+                            "binary");
+            namedPairer.onSampleOccurred(namedModel, jpgRes);
+            namedPairer.onSamplerNodeInserted(namedModel, jpgNode);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+            assertTrue(jpgNode.getParent() == null, "Expected static .jpg sampler removed cleanly");
+
+            // Also simulate an unpaired residual .png node left by async race -> swept on Stop!
+            HTTPSamplerProxy pngResidual =
+                    makeSampler("/banner.png-4", "GET", "shop.example.local", 443, "/banner.png");
+            pngResidual.setProtocol("https");
+            JMeterTreeNode pngNode = namedModel.addComponent(pngResidual, tx1Node);
+            namedPairer.onSamplerNodeInserted(namedModel, pngNode);
+
+            // 8c: Flow 2 (Login) -> /api/login with user inputs, dynamic csrf, AND simple 1/10/100
+            HTTPSamplerProxy nS2 =
+                    makeSampler("/api/login-5", "POST", "shop.example.local", 443, "/api/login");
+            nS2.setProtocol("https");
+            nS2.getArguments().addArgument(new HTTPArgument("username", "alice", true));
+            nS2.getArguments().addArgument(new HTTPArgument("password", "secret99", true));
+            nS2.getArguments().addArgument(new HTTPArgument("csrf", "RT_CSRF_99", true));
+            nS2.getArguments().addArgument(new HTTPArgument("page", "1", true));
+            nS2.getArguments().addArgument(new HTTPArgument("limit", "10", true));
+            nS2.getArguments().addArgument(new HTTPArgument("code", "100", true));
+            JMeterTreeNode nN2 = namedModel.addComponent(nS2, tx2Node);
+            HTTPSampleResult nR2 =
+                    makeResult(
+                            "/api/login-5",
+                            "POST",
+                            "https://shop.example.local/api/login",
+                            "username=alice&password=secret99&csrf=RT_CSRF_99&page=1&limit=10&code=100",
+                            "Host: shop.example.local\nContent-Type: application/x-www-form-urlencoded\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"ok\":true}");
+            namedPairer.onSampleOccurred(namedModel, nR2);
+            namedPairer.onSamplerNodeInserted(namedModel, nN2);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+
+            // BEFORE recording stops: TestPlan MUST NOT have UDVs yet (prevents ValueReplacer corruption)
+            TestPlan tp = (TestPlan) namedPlanNode.getUserObject();
+            Map<String, String> liveUdvs = tp.getUserDefinedVariables();
+            assertTrue(
+                    !liveUdvs.containsKey("SCR01_thread")
+                            && !liveUdvs.containsKey("SCR01_iteration")
+                            && !liveUdvs.containsKey("dp_rampup"),
+                    "Thread/iteration/rampup UDVs must NOT exist on TestPlan while recording is active");
+
+            // Simple 1/10/100 MUST remain untouched literals (never correlated!)
+            assertTrue("1".equals(getArgValue(nS2, "page")), "Expected simple '1' not correlated");
+            assertTrue("10".equals(getArgValue(nS2, "limit")), "Expected simple '10' not correlated");
+            assertTrue("100".equals(getArgValue(nS2, "code")), "Expected simple '100' not correlated");
+
+            // Recording stops -> finalizeSessionOnStop sweeps residual .png, configures ThreadGroup & UDVs
+            int sweptOnStop =
+                    fullMutator.finalizeSessionOnStop(
+                            namedModel,
+                            sessionState,
+                            fullCfg,
+                            namedPairer.getRecordedSamplerNodesSnapshot());
+            assertTrue(sweptOnStop == 1, "Expected 1 residual .png node swept on Stop, got " + sweptOnStop);
+            assertTrue(pngNode.getParent() == null, "Expected residual .png node removed on Stop");
+
+            // Assert naming convention: SCR01 / SCR01_T01 / SCR01_T01_R01 / SCR01_T02 / SCR01_T02_R01
+            assertTrue("SCR01".equals(recTg.getName()), "Expected ThreadGroup SCR01, got " + recTg.getName());
+            assertTrue(
+                    "SCR01_T01".equals(tx1.getName()),
+                    "Expected SCR01_T01, got " + tx1.getName());
+            assertTrue(
+                    "SCR01_T01_R01".equals(nS1.getName()),
+                    "Expected SCR01_T01_R01, got " + nS1.getName());
+            assertTrue(
+                    "SCR01_T02".equals(tx2.getName()),
+                    "Expected SCR01_T02, got " + tx2.getName());
+            assertTrue(
+                    "SCR01_T02_R01".equals(nS2.getName()),
+                    "Expected SCR01_T02_R01, got " + nS2.getName());
+
+            // Assert ThreadGroup keeps plain numeric 1 settings (no *_thread / dp_rampup / *_iteration)
+            assertTrue(
+                    "1".equals(recTg.getPropertyAsString(ThreadGroup.NUM_THREADS)),
+                    "Expected plain '1' threads on ThreadGroup, got "
+                            + recTg.getPropertyAsString(ThreadGroup.NUM_THREADS));
+            assertTrue(
+                    "1".equals(recTg.getPropertyAsString(ThreadGroup.RAMP_TIME)),
+                    "Expected plain '1' ramp-up on ThreadGroup, got "
+                            + recTg.getPropertyAsString(ThreadGroup.RAMP_TIME));
+            assertTrue(
+                    "1"
+                            .equals(
+                                    ((LoopController) recTg.getSamplerController())
+                                            .getPropertyAsString(LoopController.LOOPS)),
+                    "Expected plain '1' loop count on ThreadGroup LoopController");
+            assertTrue(!nS1.getPath().contains("SCR01_") && !nS2.getPath().contains("dp_rampup"),
+                    "ThreadGroup variables must never leak into sampler paths");
+
+            // Assert TestPlan UDVs added cleanly AFTER Stop (without *_thread / *_iteration / dp_rampup)
+            assertTrue("".equals(nS1.getDomain()) && "".equals(nS2.getDomain()), "Expected sampler domain inherited from HTTP Request Defaults");
+            Map<String, String> udvs = tp.getUserDefinedVariables();
+            assertTrue(!udvs.containsKey("SCR01_thread"), "SCR01_thread UDV must not exist");
+            assertTrue(!udvs.containsKey("SCR01_iteration"), "SCR01_iteration UDV must not exist");
+            assertTrue(!udvs.containsKey("dp_rampup"), "dp_rampup UDV must not exist");
+            assertTrue("shop.example.local".equals(udvs.get("dp_host")), "Expected dp_host UDV");
+            assertTrue("443".equals(udvs.get("dp_port")), "Expected dp_port UDV");
+            assertTrue("https".equals(udvs.get("dp_protocol")), "Expected dp_protocol UDV");
+
+            // Verify stashing conflicting UDVs on a subsequent recording removes dp_* from TestPlan while recording
+            fullMutator.stashRecordingConflictingUdvs(namedModel, sessionState);
+            assertTrue(
+                    !tp.getUserDefinedVariables().containsKey("dp_host")
+                            && !tp.getUserDefinedVariables().containsKey("dp_port"),
+                    "Expected conflicting dp_* UDVs stashed out of TestPlan during active recording");
+            fullMutator.finalizeSessionOnStop(
+                    namedModel, sessionState, fullCfg, namedPairer.getRecordedSamplerNodesSnapshot());
+            assertTrue(
+                    "shop.example.local".equals(tp.getUserDefinedVariables().get("dp_host"))
+                            && "443".equals(tp.getUserDefinedVariables().get("dp_port")),
+                    "Expected stashed dp_* UDVs restored cleanly on stop");
+
+            assertTrue(!namedModel.getNodesOfType(ConfigTestElement.class).isEmpty(), "Expected HTTP Request Defaults");
+            assertTrue("${dp_username}".equals(getArgValue(nS2, "username")), "Expected dp_username parameter");
+            assertTrue("${dp_password}".equals(getArgValue(nS2, "password")), "Expected dp_password parameter");
+            assertTrue("${dc_csrf_token}".equals(getArgValue(nS2, "csrf")), "Expected dc_csrf_token correlation");
+            assertTrue(!namedModel.getNodesOfType(CSVDataSet.class).isEmpty(), "Expected CSVDataSet under TestPlan");
+            CSVDataSet liveCsv = (CSVDataSet) namedModel.getNodesOfType(CSVDataSet.class).get(0).getUserObject();
+            assertTrue(
+                    "${dp_filepath}/data/users.csv".equals(liveCsv.getPropertyAsString("filename")),
+                    "Unexpected live CSVDataSet filename: " + liveCsv.getPropertyAsString("filename"));
+            assertTrue(
+                    "dp_username,dp_password".equals(liveCsv.getPropertyAsString("variableNames")),
+                    "Unexpected live CSVDataSet variableNames: "
+                            + liveCsv.getPropertyAsString("variableNames"));
+            File writtenUsersCsv = new File(new File(csvBase, "data"), "users.csv");
+            assertTrue(writtenUsersCsv.isFile(), "Missing generated users.csv at " + writtenUsersCsv);
+            String csvText = new String(Files.readAllBytes(writtenUsersCsv.toPath()), StandardCharsets.UTF_8);
+            assertTrue(
+                    csvText.contains("dp_username,dp_password")
+                            && csvText.contains("alice,secret99"),
+                    "Unexpected users.csv contents: " + csvText);
+
+            // Save & reload TestPlan JMX with HttpDefaults & CSVDataSet to guarantee valid XML
+            File namedJmx = new File(csvBase, "named_param_correlated.jmx");
+            try (FileOutputStream fos = new FileOutputStream(namedJmx)) {
+                SaveService.saveTree(unwrapTreeModel(namedModel), fos);
+            }
+            HashTree reloadedNamed = SaveService.loadTree(namedJmx);
+            SearchByClass<CSVDataSet> csvSearch = new SearchByClass<>(CSVDataSet.class);
+            reloadedNamed.traverse(csvSearch);
+            assertTrue(csvSearch.getSearchResults().size() == 1, "Expected 1 CSVDataSet in saved JMX");
+            namedClient.stopSession();
+            System.out.println("[PASS] Live SCR01 / SCR01_T01 / SCR01_T01_R01 naming + deferred UDVs + asset filtering + CSVDataSet verified.");
+        } finally {
+            namedClient.shutdown();
         }
     }
 

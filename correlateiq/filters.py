@@ -185,7 +185,10 @@ def evaluate_filter_rule(
             f"Host '{req.host}' matched third-party exclude rule '{matched_host}'.",
         )
 
-    matched_ext = _match_extension(req.path, config.exclude_extensions)
+    matched_ext = (
+        _match_extension(req.path, config.exclude_extensions)
+        or _match_extension(urlsplit(target_url).path, config.exclude_extensions)
+    )
     if matched_ext is not None:
         return (
             f"exclude_extensions:.{matched_ext}",

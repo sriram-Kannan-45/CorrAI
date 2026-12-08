@@ -1,20 +1,35 @@
 package com.corrai.realtime.jmeter;
 
+import com.corrai.realtime.jmeter.LiveModels.EndpointDefaultsSpec;
 import com.corrai.realtime.jmeter.LiveModels.ExtractorSpec;
+import com.corrai.realtime.jmeter.LiveModels.ParameterSpec;
+import com.corrai.realtime.jmeter.LiveModels.RealtimeFilterConfig;
 import com.corrai.realtime.jmeter.LiveModels.ReplacementSpec;
 import com.corrai.realtime.jmeter.LiveModels.SampleAnalysisResponse;
+import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import javax.swing.SwingUtilities;
 import javax.swing.tree.TreeNode;
 import org.apache.jmeter.config.Argument;
 import org.apache.jmeter.config.Arguments;
+import org.apache.jmeter.config.CSVDataSet;
+import org.apache.jmeter.config.ConfigTestElement;
+import org.apache.jmeter.control.LoopController;
+import org.apache.jmeter.control.TransactionController;
 import org.apache.jmeter.extractor.BoundaryExtractor;
 import org.apache.jmeter.extractor.HtmlExtractor;
 import org.apache.jmeter.extractor.RegexExtractor;
@@ -24,17 +39,31 @@ import org.apache.jmeter.gui.tree.JMeterTreeModel;
 import org.apache.jmeter.gui.tree.JMeterTreeNode;
 import org.apache.jmeter.protocol.http.control.Header;
 import org.apache.jmeter.protocol.http.control.HeaderManager;
+import org.apache.jmeter.protocol.http.control.RecordingController;
 import org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase;
 import org.apache.jmeter.protocol.http.util.HTTPArgument;
+import org.apache.jmeter.services.FileServer;
 import org.apache.jmeter.testelement.AbstractScopedTestElement;
 import org.apache.jmeter.testelement.TestElement;
+import org.apache.jmeter.testelement.TestPlan;
 import org.apache.jmeter.testelement.property.JMeterProperty;
+import org.apache.jmeter.testelement.property.TestElementProperty;
+import org.apache.jmeter.threads.ThreadGroup;
 
 /**
  * Applies incremental JMeter Test Plan mutations (creating extractors and replacing dynamic values)
  * and supports exact per-correlation revert.
  */
 public final class LiveTreeMutator {
+
+    public static final String DEFAULT_SCRIPT_PREFIX = "SCR01";
+    public static final String DEFAULT_TX_PATTERN = "{tg}_T{nn}";
+    public static final String DEFAULT_SAMPLER_PATTERN = "{tg}_T{nn}_R{seq}";
+
+    private static final Pattern STATIC_ASSET_EXT_PATTERN =
+            Pattern.compile(
+                    ".*\\.(?:css|js|mjs|png|jpe?g|gif|svg|ico|cur|bmp|tiff?|woff2?|ttf|eot|otf|map|webp|avif|mp4|webm|mp3|wav|ogg|flv|swf|wasm|webmanifest|gz|br)$",
+                    Pattern.CASE_INSENSITIVE);
 
     /**
      * Undo record for a single live extractor or replacement mutation.
@@ -73,11 +102,45 @@ public final class LiveTreeMutator {
     }
 
     /**
+     * Per-recording mutable state tracking live Transaction / Sampler counters and environment setup.
+     */
+    public static final class LiveSessionState {
+        public boolean envInitialized;
+        public String effectiveTgPrefix = DEFAULT_SCRIPT_PREFIX;
+        public int nextTxIndex = 1;
+        public final Map<JMeterTreeNode, Integer> txIndexByContainer = new IdentityHashMap<>();
+        public final Map<JMeterTreeNode, Integer> samplerSeqByContainer = new IdentityHashMap<>();
+        public final Set<JMeterTreeNode> renamedTxNodes =
+                Collections.newSetFromMap(new IdentityHashMap<>());
+        public EndpointDefaultsSpec firstEndpointDefaults;
+        public final List<ParameterSpec> latestParameters = new ArrayList<>();
+        public final Map<String, String> stashedPlanUdvs = new LinkedHashMap<>();
+        public String lastUsersCsvWritten = "";
+        public File csvBaseDirOverride;
+
+        public void reset() {
+            envInitialized = false;
+            effectiveTgPrefix = DEFAULT_SCRIPT_PREFIX;
+            nextTxIndex = 1;
+            txIndexByContainer.clear();
+            samplerSeqByContainer.clear();
+            renamedTxNodes.clear();
+            firstEndpointDefaults = null;
+            latestParameters.clear();
+            stashedPlanUdvs.clear();
+            lastUsersCsvWritten = "";
+        }
+    }
+
+    /**
      * Summary counts returned by applying one {@link SampleAnalysisResponse}.
      */
     public static final class ApplyOutcome {
         public int extractorsAdded;
         public int replacementsApplied;
+        public boolean removedFilteredNode;
+        public String assignedSamplerName = "";
+        public File writtenUsersCsvFile;
         public final List<String> notes = new ArrayList<>();
     }
 
@@ -86,6 +149,16 @@ public final class LiveTreeMutator {
             SampleAnalysisResponse response,
             Map<String, JMeterTreeNode> samplerNodesById,
             List<MutationRecord> history) {
+        return applyAnalysis(treeModel, response, samplerNodesById, history, null, null);
+    }
+
+    public ApplyOutcome applyAnalysis(
+            JMeterTreeModel treeModel,
+            SampleAnalysisResponse response,
+            Map<String, JMeterTreeNode> samplerNodesById,
+            List<MutationRecord> history,
+            LiveSessionState sessionState,
+            RealtimeFilterConfig filterConfig) {
         final ApplyOutcome outcome = new ApplyOutcome();
         if (treeModel == null || response == null) {
             return outcome;
@@ -93,6 +166,33 @@ public final class LiveTreeMutator {
 
         runOnTreeThread(
                 () -> {
+                    List<JMeterTreeNode> touchedNodes = new ArrayList<>();
+                    JMeterTreeNode currentSampleNode = samplerNodesById.get(response.sampleId);
+
+                    if (!response.kept) {
+                        if (filterConfig != null
+                                && filterConfig.removeFilteredSamplers
+                                && !"redirect_hop".equals(response.filterRule)
+                                && !"jmeter_recorder_filter".equals(response.filterRule)
+                                && currentSampleNode != null
+                                && currentSampleNode.getParent() != null) {
+                            treeModel.removeNodeFromParent(currentSampleNode);
+                            outcome.removedFilteredNode = true;
+                        }
+                        return;
+                    }
+
+                    if (sessionState != null && filterConfig != null && currentSampleNode != null) {
+                        applyLiveEnvNamingAndParams(
+                                treeModel,
+                                currentSampleNode,
+                                response,
+                                sessionState,
+                                filterConfig,
+                                outcome,
+                                touchedNodes);
+                    }
+
                     for (ExtractorSpec spec : response.addExtractors) {
                         JMeterTreeNode sourceNode = samplerNodesById.get(spec.sourceSampleId);
                         if (sourceNode == null) {
@@ -108,6 +208,7 @@ public final class LiveTreeMutator {
                             JMeterTreeNode created = treeModel.addComponent(extractor, sourceNode);
                             if (created != null) {
                                 outcome.extractorsAdded++;
+                                touchedNodes.add(sourceNode);
                                 history.add(
                                         new MutationRecord(
                                                 spec.correlationId,
@@ -139,6 +240,135 @@ public final class LiveTreeMutator {
                         }
                         if (applyReplacement(treeModel, targetNode, rep, history)) {
                             outcome.replacementsApplied++;
+                            touchedNodes.add(targetNode);
+                        }
+                    }
+
+                    GuiPackage gui = GuiPackage.getInstance();
+                    if (gui != null && gui.getMainFrame() != null && !touchedNodes.isEmpty()) {
+                        JMeterTreeNode selected = gui.getTreeListener().getCurrentNode();
+                        if (selected != null && touchedNodes.contains(selected)) {
+                            gui.updateCurrentGui();
+                        }
+                    }
+                });
+        return outcome;
+    }
+
+    /**
+     * Temporarily removes CorrAI-managed TestPlan User Defined Variables while {@code ProxyControl}
+     * is recording so JMeter's {@code ValueReplacer} cannot rewrite host/port/parameter literals in paths/params.
+     */
+    public void stashRecordingConflictingUdvs(JMeterTreeModel treeModel, LiveSessionState state) {
+        if (treeModel == null || state == null) {
+            return;
+        }
+        runOnTreeThread(
+                () -> {
+                    JMeterTreeNode testPlanNode = findFirstNodeOfType(treeModel, TestPlan.class);
+                    if (testPlanNode == null || !(testPlanNode.getUserObject() instanceof TestPlan)) {
+                        return;
+                    }
+                    TestPlan plan = (TestPlan) testPlanNode.getUserObject();
+                    Arguments args = plan.getArguments();
+                    if (args == null) {
+                        return;
+                    }
+                    boolean changed = false;
+                    for (int i = args.getArgumentCount() - 1; i >= 0; i--) {
+                        Argument arg = args.getArgument(i);
+                        if (arg == null || arg.getName() == null) {
+                            continue;
+                        }
+                        String name = arg.getName().trim();
+                        if (isCorrAiManagedPlanUdv(name)) {
+                            state.stashedPlanUdvs.putIfAbsent(name, arg.getValue() == null ? "" : arg.getValue());
+                            args.removeArgument(i);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        treeModel.nodeChanged(testPlanNode);
+                    }
+                });
+    }
+
+    /**
+     * Finalizes Test Plan structure AFTER recording stops: removes any residual filtered static-asset
+     * nodes, re-numbers samplers gaplessly, adds Test Plan UDVs, configures ThreadGroup thread/ramp/loop
+     * variables ONLY on the ThreadGroup, and ensures HTTP Request Defaults.
+     */
+    public int finalizeSessionOnStop(
+            JMeterTreeModel treeModel,
+            LiveSessionState state,
+            RealtimeFilterConfig cfg,
+            List<JMeterTreeNode> recordedSamplerNodes) {
+        if (treeModel == null) {
+            return 0;
+        }
+        final int[] sweptCount = {0};
+        runOnTreeThread(
+                () -> {
+                    JMeterTreeNode testPlanNode = findFirstNodeOfType(treeModel, TestPlan.class);
+                    JMeterTreeNode tgNode = findFirstNodeOfType(treeModel, ThreadGroup.class);
+
+                    if (cfg != null && cfg.removeFilteredSamplers && recordedSamplerNodes != null) {
+                        for (JMeterTreeNode node : recordedSamplerNodes) {
+                            if (node != null
+                                    && node.getParent() != null
+                                    && node.getUserObject() instanceof HTTPSamplerBase) {
+                                HTTPSamplerBase sampler = (HTTPSamplerBase) node.getUserObject();
+                                if (isLikelyStaticAssetPath(sampler.getPath())
+                                        || isLikelyStaticAssetPath(sampler.getName())) {
+                                    treeModel.removeNodeFromParent(node);
+                                    sweptCount[0]++;
+                                }
+                            }
+                        }
+                    }
+
+                    if (cfg != null && cfg.autoNaming && state != null && sweptCount[0] > 0) {
+                        renumberSurvivingSamplersInContainers(treeModel, state, cfg, recordedSamplerNodes);
+                    }
+
+                    if (testPlanNode != null && testPlanNode.getUserObject() instanceof TestPlan) {
+                        TestPlan plan = (TestPlan) testPlanNode.getUserObject();
+                        boolean changedPlan = false;
+                        if (state != null && !state.stashedPlanUdvs.isEmpty()) {
+                            for (Map.Entry<String, String> entry : state.stashedPlanUdvs.entrySet()) {
+                                changedPlan |= ensurePlanUdvIfMissing(plan, entry.getKey(), entry.getValue());
+                            }
+                            state.stashedPlanUdvs.clear();
+                        }
+
+                        if (cfg != null && cfg.autoParameterize) {
+                            EndpointDefaultsSpec ep =
+                                    state != null ? state.firstEndpointDefaults : null;
+                            if (ep != null && ep.host != null && !ep.host.isEmpty()) {
+                                changedPlan |= ensurePlanUdvIfMissing(plan, "dp_protocol", ep.protocol);
+                                changedPlan |= ensurePlanUdvIfMissing(plan, "dp_host", ep.host);
+                                if (ep.port != null && !ep.port.isEmpty()) {
+                                    changedPlan |= ensurePlanUdvIfMissing(plan, "dp_port", ep.port);
+                                }
+                                ensureHttpRequestDefaults(treeModel, testPlanNode, ep);
+                            }
+
+                            changedPlan |=
+                                    ensurePlanUdvIfMissing(
+                                            plan,
+                                            "dp_filepath",
+                                            "${__BeanShell(import org.apache.jmeter.services.FileServer; "
+                                                    + "FileServer.getFileServer().getBaseDir();)}");
+
+                            if ("udv".equalsIgnoreCase(cfg.paramMode) && state != null) {
+                                for (ParameterSpec p : state.latestParameters) {
+                                    changedPlan |= ensurePlanUdvIfMissing(plan, p.field, p.run1Value);
+                                }
+                            }
+                        }
+
+                        if (changedPlan) {
+                            treeModel.nodeChanged(testPlanNode);
                         }
                     }
 
@@ -147,7 +377,482 @@ public final class LiveTreeMutator {
                         gui.updateCurrentGui();
                     }
                 });
-        return outcome;
+        return sweptCount[0];
+    }
+
+    private static boolean isCorrAiManagedPlanUdv(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        return name.startsWith("dp_") && !"dp_rampup".equals(name);
+    }
+
+    public static boolean isLikelyStaticAssetPath(String rawPathOrUrl) {
+        if (rawPathOrUrl == null || rawPathOrUrl.trim().isEmpty()) {
+            return false;
+        }
+        String clean = rawPathOrUrl.trim();
+        int schemeIdx = clean.indexOf("://");
+        if (schemeIdx >= 0) {
+            int slashIdx = clean.indexOf('/', schemeIdx + 3);
+            clean = slashIdx >= 0 ? clean.substring(slashIdx) : "";
+        }
+        int qIdx = clean.indexOf('?');
+        if (qIdx >= 0) {
+            clean = clean.substring(0, qIdx);
+        }
+        int hashIdx = clean.indexOf('#');
+        if (hashIdx >= 0) {
+            clean = clean.substring(0, hashIdx);
+        }
+        int semiIdx = clean.indexOf(';');
+        if (semiIdx >= 0) {
+            clean = clean.substring(0, semiIdx);
+        }
+        clean = clean.trim();
+        if (clean.isEmpty() || "/".equals(clean)) {
+            return false;
+        }
+        return STATIC_ASSET_EXT_PATTERN.matcher(clean).matches();
+    }
+
+    private static void renumberSurvivingSamplersInContainers(
+            JMeterTreeModel treeModel,
+            LiveSessionState state,
+            RealtimeFilterConfig cfg,
+            List<JMeterTreeNode> recordedSamplerNodes) {
+        if (recordedSamplerNodes == null || recordedSamplerNodes.isEmpty()) {
+            return;
+        }
+        JMeterTreeNode tgNode = findFirstNodeOfType(treeModel, ThreadGroup.class);
+        Map<JMeterTreeNode, Integer> seqPerContainer = new IdentityHashMap<>();
+        String sPattern =
+                (cfg.samplerPattern == null || cfg.samplerPattern.trim().isEmpty())
+                        ? DEFAULT_SAMPLER_PATTERN
+                        : cfg.samplerPattern;
+        for (JMeterTreeNode samplerNode : recordedSamplerNodes) {
+            if (samplerNode == null
+                    || samplerNode.getParent() == null
+                    || !(samplerNode.getUserObject() instanceof HTTPSamplerBase)) {
+                continue;
+            }
+            JMeterTreeNode containerNode = findNamingContainer(samplerNode, tgNode);
+            Integer txIdx = state.txIndexByContainer.get(containerNode);
+            if (txIdx == null) {
+                continue;
+            }
+            int seq = seqPerContainer.merge(containerNode, 1, Integer::sum);
+            HTTPSamplerBase sampler = (HTTPSamplerBase) samplerNode.getUserObject();
+            String updatedName =
+                    formatNamingPattern(
+                            sPattern,
+                            state.effectiveTgPrefix,
+                            txIdx,
+                            seq,
+                            "Step",
+                            "req",
+                            sampler.getMethod());
+            if (!updatedName.equals(sampler.getName()) && !sPattern.contains("{path}")) {
+                sampler.setName(updatedName);
+                treeModel.nodeChanged(samplerNode);
+            }
+        }
+    }
+
+    private static void applyLiveEnvNamingAndParams(
+            JMeterTreeModel treeModel,
+            JMeterTreeNode samplerNode,
+            SampleAnalysisResponse response,
+            LiveSessionState state,
+            RealtimeFilterConfig cfg,
+            ApplyOutcome outcome,
+            List<JMeterTreeNode> touchedNodes) {
+        JMeterTreeNode testPlanNode = findFirstNodeOfType(treeModel, TestPlan.class);
+        JMeterTreeNode tgNode = findAncestorNodeOfType(samplerNode, ThreadGroup.class);
+        if (tgNode == null) {
+            tgNode = findFirstNodeOfType(treeModel, ThreadGroup.class);
+        }
+
+        if (!state.envInitialized) {
+            String configuredPrefix =
+                    (cfg.scriptPrefix == null || cfg.scriptPrefix.trim().isEmpty())
+                            ? DEFAULT_SCRIPT_PREFIX
+                            : cfg.scriptPrefix.trim();
+            if (cfg.autoNaming && tgNode != null && tgNode.getUserObject() instanceof ThreadGroup) {
+                ThreadGroup tg = (ThreadGroup) tgNode.getUserObject();
+                String curName = tg.getName() == null ? "" : tg.getName().trim();
+                if (curName.isEmpty()
+                        || "Thread Group".equalsIgnoreCase(curName)
+                        || "SER01".equalsIgnoreCase(curName)
+                        || "SCR01_Recorded".equalsIgnoreCase(curName)) {
+                    state.effectiveTgPrefix = configuredPrefix;
+                    tg.setName(configuredPrefix);
+                    treeModel.nodeChanged(tgNode);
+                    touchedNodes.add(tgNode);
+                } else {
+                    state.effectiveTgPrefix = sanitizeIdentifier(curName, configuredPrefix);
+                }
+            } else {
+                state.effectiveTgPrefix = configuredPrefix;
+            }
+            state.envInitialized = true;
+        }
+
+        if (state.firstEndpointDefaults == null
+                && response.endpointDefaults != null
+                && response.endpointDefaults.host != null
+                && !response.endpointDefaults.host.isEmpty()) {
+            state.firstEndpointDefaults = response.endpointDefaults;
+        }
+
+        // Clear hardcoded host/port/protocol on recorded samplers matching HTTP Request Defaults
+        // (HTTP Request Defaults + Test Plan UDVs are created on Stop so ValueReplacer never corrupts live recording)
+        if (cfg.autoParameterize
+                && response.endpointDefaults != null
+                && response.endpointDefaults.matchesDefault
+                && samplerNode.getUserObject() instanceof HTTPSamplerBase) {
+            HTTPSamplerBase sampler = (HTTPSamplerBase) samplerNode.getUserObject();
+            sampler.setDomain("");
+            sampler.setProtocol("");
+            sampler.setProperty("HTTPSampler.port", "");
+            treeModel.nodeChanged(samplerNode);
+            touchedNodes.add(samplerNode);
+        }
+
+        // Live Transaction + Sampler naming convention (SCR01 / SCR01_T01 / SCR01_T01_R01)
+        if (cfg.autoNaming && samplerNode.getUserObject() instanceof HTTPSamplerBase) {
+            HTTPSamplerBase sampler = (HTTPSamplerBase) samplerNode.getUserObject();
+            JMeterTreeNode containerNode = findNamingContainer(samplerNode, tgNode);
+            int txIdx = state.txIndexByContainer.computeIfAbsent(containerNode, k -> state.nextTxIndex++);
+            String txAction =
+                    (response.samplerAction == null || response.samplerAction.isEmpty())
+                            ? "Step"
+                            : response.samplerAction;
+
+            if (containerNode != null && containerNode.getUserObject() instanceof TransactionController) {
+                TransactionController tc = (TransactionController) containerNode.getUserObject();
+                String existingTcName = tc.getName() == null ? "" : tc.getName().trim();
+                String actionForTx = deriveTransactionAction(existingTcName, txAction);
+                txAction = actionForTx;
+                if (!state.renamedTxNodes.contains(containerNode)) {
+                    state.renamedTxNodes.add(containerNode);
+                    if (!matchesExplicitTxNaming(existingTcName, state.effectiveTgPrefix)) {
+                        String txPattern =
+                                (cfg.transactionPattern == null
+                                                || cfg.transactionPattern.trim().isEmpty())
+                                        ? DEFAULT_TX_PATTERN
+                                        : cfg.transactionPattern;
+                        String newTxName =
+                                formatNamingPattern(
+                                        txPattern,
+                                        state.effectiveTgPrefix,
+                                        txIdx,
+                                        0,
+                                        actionForTx,
+                                        response.samplerPathSlug,
+                                        sampler.getMethod());
+                        tc.setName(newTxName);
+                        treeModel.nodeChanged(containerNode);
+                        touchedNodes.add(containerNode);
+                    }
+                }
+            }
+
+            int seq = state.samplerSeqByContainer.merge(containerNode, 1, Integer::sum);
+            String sPattern =
+                    (cfg.samplerPattern == null || cfg.samplerPattern.trim().isEmpty())
+                            ? DEFAULT_SAMPLER_PATTERN
+                            : cfg.samplerPattern;
+            String newSamplerName =
+                    formatNamingPattern(
+                            sPattern,
+                            state.effectiveTgPrefix,
+                            txIdx,
+                            seq,
+                            txAction,
+                            response.samplerPathSlug,
+                            sampler.getMethod());
+            sampler.setName(newSamplerName);
+            outcome.assignedSamplerName = newSamplerName;
+            treeModel.nodeChanged(samplerNode);
+            touchedNodes.add(samplerNode);
+        }
+
+        // Track user-input parameters; CSVDataSet + users.csv update live, UDVs wait until Stop
+        if (cfg.autoParameterize && response.parameters != null && !response.parameters.isEmpty()) {
+            state.latestParameters.clear();
+            state.latestParameters.addAll(response.parameters);
+            if (!"udv".equalsIgnoreCase(cfg.paramMode)
+                    && testPlanNode != null
+                    && testPlanNode.getUserObject() instanceof TestPlan) {
+                String relCsv =
+                        (cfg.csvFilename == null || cfg.csvFilename.trim().isEmpty())
+                                ? "data/users.csv"
+                                : cfg.csvFilename.trim().replace('\\', '/');
+                ensureCsvDataSet(treeModel, testPlanNode, response.parameters, relCsv);
+                if (response.usersCsv != null
+                        && !response.usersCsv.isEmpty()
+                        && !response.usersCsv.equals(state.lastUsersCsvWritten)) {
+                    File csvFile = writeLiveUsersCsv(state, relCsv, response.usersCsv, outcome);
+                    if (csvFile != null) {
+                        state.lastUsersCsvWritten = response.usersCsv;
+                        outcome.writtenUsersCsvFile = csvFile;
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean ensurePlanUdvIfMissing(TestPlan plan, String name, String value) {
+        if (plan == null || name == null || name.isEmpty() || value == null) {
+            return false;
+        }
+        Map<String, String> existing = plan.getUserDefinedVariables();
+        if (existing != null && existing.containsKey(name)) {
+            return false;
+        }
+        plan.addParameter(name, value);
+        return true;
+    }
+
+    private static void ensureHttpRequestDefaults(
+            JMeterTreeModel treeModel, JMeterTreeNode testPlanNode, EndpointDefaultsSpec ep) {
+        for (JMeterTreeNode node : treeModel.getNodesOfType(ConfigTestElement.class)) {
+            Object uo = node.getUserObject();
+            if (uo instanceof ConfigTestElement
+                    && "HTTP Request Defaults".equals(((ConfigTestElement) uo).getName())) {
+                return;
+            }
+        }
+        ConfigTestElement cfg = new ConfigTestElement();
+        cfg.setName("HTTP Request Defaults");
+        cfg.setEnabled(true);
+        cfg.setProperty(
+                TestElement.GUI_CLASS, "org.apache.jmeter.protocol.http.config.gui.HttpDefaultsGui");
+        cfg.setProperty(TestElement.TEST_CLASS, ConfigTestElement.class.getName());
+        cfg.setProperty(new TestElementProperty("HTTPsampler.Arguments", new Arguments()));
+        cfg.setProperty("HTTPSampler.domain", "${dp_host}");
+        cfg.setProperty(
+                "HTTPSampler.port",
+                (ep.port != null && !ep.port.isEmpty()) ? "${dp_port}" : "");
+        cfg.setProperty(
+                "HTTPSampler.protocol",
+                (ep.protocol != null && !ep.protocol.isEmpty()) ? "${dp_protocol}" : "");
+        cfg.setProperty("HTTPSampler.contentEncoding", "UTF-8");
+        cfg.setProperty("HTTPSampler.path", "");
+        cfg.setProperty("HTTPSampler.concurrentPool", "6");
+        try {
+            treeModel.addComponent(cfg, testPlanNode);
+        } catch (org.apache.jmeter.exceptions.IllegalUserActionException ignored) {
+            // Ignore
+        }
+    }
+
+    private static void ensureCsvDataSet(
+            JMeterTreeModel treeModel,
+            JMeterTreeNode testPlanNode,
+            List<ParameterSpec> parameters,
+            String relCsvPath) {
+        List<String> fields = new ArrayList<>();
+        for (ParameterSpec p : parameters) {
+            if (p.field != null && !p.field.isEmpty()) {
+                fields.add(p.field);
+            }
+        }
+        if (fields.isEmpty()) {
+            return;
+        }
+        String varNames = String.join(",", fields);
+        String resolvedFilename = resolveCsvFilenameExpr(relCsvPath);
+
+        List<JMeterTreeNode> existing = treeModel.getNodesOfType(CSVDataSet.class);
+        if (!existing.isEmpty() && existing.get(0).getUserObject() instanceof CSVDataSet) {
+            JMeterTreeNode node = existing.get(0);
+            CSVDataSet csv = (CSVDataSet) node.getUserObject();
+            csv.setVariableNames(varNames);
+            csv.setProperty("variableNames", varNames);
+            csv.setFilename(resolvedFilename);
+            csv.setProperty("filename", resolvedFilename);
+            treeModel.nodeChanged(node);
+            return;
+        }
+
+        CSVDataSet csv = new CSVDataSet();
+        String stem = deriveCsvStem(relCsvPath);
+        csv.setName("CSV_" + stem);
+        csv.setEnabled(true);
+        csv.setProperty(TestElement.GUI_CLASS, "org.apache.jmeter.testbeans.gui.TestBeanGUI");
+        csv.setProperty(TestElement.TEST_CLASS, CSVDataSet.class.getName());
+        csv.setDelimiter(",");
+        csv.setProperty("delimiter", ",");
+        csv.setFileEncoding("UTF-8");
+        csv.setProperty("fileEncoding", "UTF-8");
+        csv.setFilename(resolvedFilename);
+        csv.setProperty("filename", resolvedFilename);
+        csv.setIgnoreFirstLine(true);
+        csv.setProperty("ignoreFirstLine", true);
+        csv.setQuotedData(false);
+        csv.setProperty("quotedData", false);
+        csv.setRecycle(true);
+        csv.setProperty("recycle", true);
+        csv.setShareMode("shareMode.all");
+        csv.setProperty("shareMode", "shareMode.all");
+        csv.setStopThread(false);
+        csv.setProperty("stopThread", false);
+        csv.setVariableNames(varNames);
+        csv.setProperty("variableNames", varNames);
+        try {
+            treeModel.addComponent(csv, testPlanNode);
+        } catch (org.apache.jmeter.exceptions.IllegalUserActionException ignored) {
+            // Ignore
+        }
+    }
+
+    private static File writeLiveUsersCsv(
+            LiveSessionState state, String relCsvPath, String csvContent, ApplyOutcome outcome) {
+        try {
+            File baseDir = state.csvBaseDirOverride;
+            if (baseDir == null) {
+                String fsBase = FileServer.getFileServer().getBaseDir();
+                baseDir =
+                        (fsBase != null && !fsBase.trim().isEmpty())
+                                ? new File(fsBase.trim())
+                                : new File(".");
+            }
+            String cleanRel = relCsvPath.startsWith("./") ? relCsvPath.substring(2) : relCsvPath;
+            File outFile =
+                    new File(cleanRel).isAbsolute()
+                            ? new File(cleanRel)
+                            : new File(baseDir, cleanRel.replace('/', File.separatorChar));
+            File parent = outFile.getParentFile();
+            if (parent != null) {
+                parent.mkdirs();
+            }
+            Files.write(outFile.toPath(), csvContent.getBytes(StandardCharsets.UTF_8));
+            return outFile;
+        } catch (IOException ex) {
+            outcome.notes.add("Could not write users.csv: " + ex.getMessage());
+            return null;
+        }
+    }
+
+    private static String resolveCsvFilenameExpr(String relCsvPath) {
+        String clean = relCsvPath.trim().replace('\\', '/');
+        if (clean.startsWith("${") || clean.startsWith("/") || clean.matches("^[A-Za-z]:/.*")) {
+            return clean;
+        }
+        if (clean.startsWith("./")) {
+            clean = clean.substring(2);
+        }
+        while (clean.startsWith("/")) {
+            clean = clean.substring(1);
+        }
+        if (clean.isEmpty()) {
+            clean = "data/users.csv";
+        }
+        return "${dp_filepath}/" + clean;
+    }
+
+    private static String deriveCsvStem(String relCsvPath) {
+        String norm = relCsvPath.replace('\\', '/');
+        int slash = norm.lastIndexOf('/');
+        String file = slash >= 0 ? norm.substring(slash + 1) : norm;
+        int dot = file.indexOf('.');
+        String stem = dot > 0 ? file.substring(0, dot) : file;
+        return stem.isEmpty() ? "users" : stem;
+    }
+
+    private static JMeterTreeNode findFirstNodeOfType(JMeterTreeModel treeModel, Class<?> type) {
+        List<JMeterTreeNode> nodes = treeModel.getNodesOfType(type);
+        return nodes.isEmpty() ? null : nodes.get(0);
+    }
+
+    private static JMeterTreeNode findAncestorNodeOfType(JMeterTreeNode node, Class<?> type) {
+        TreeNode cur = node != null ? node.getParent() : null;
+        while (cur instanceof JMeterTreeNode) {
+            JMeterTreeNode jNode = (JMeterTreeNode) cur;
+            if (type.isInstance(jNode.getUserObject())) {
+                return jNode;
+            }
+            cur = jNode.getParent();
+        }
+        return null;
+    }
+
+    private static JMeterTreeNode findNamingContainer(
+            JMeterTreeNode samplerNode, JMeterTreeNode tgNode) {
+        JMeterTreeNode tx = findAncestorNodeOfType(samplerNode, TransactionController.class);
+        if (tx != null) {
+            return tx;
+        }
+        JMeterTreeNode rec = findAncestorNodeOfType(samplerNode, RecordingController.class);
+        if (rec != null) {
+            return rec;
+        }
+        return tgNode != null ? tgNode : (JMeterTreeNode) samplerNode.getParent();
+    }
+
+    private static String deriveTransactionAction(String existingTcName, String fallbackAction) {
+        if (existingTcName == null
+                || existingTcName.isEmpty()
+                || "Transaction Controller".equalsIgnoreCase(existingTcName)
+                || "Recording Controller".equalsIgnoreCase(existingTcName)) {
+            return fallbackAction;
+        }
+        String stripped = existingTcName.replaceFirst("^(?:[A-Za-z]+\\d+_?)?T\\d+_?", "");
+        if (stripped.isEmpty()) {
+            return fallbackAction;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String tok : stripped.split("[-_.\\s]+")) {
+            String clean = tok.replaceAll("[^a-zA-Z0-9]", "");
+            if (!clean.isEmpty()) {
+                sb.append(Character.toUpperCase(clean.charAt(0))).append(clean.substring(1));
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : fallbackAction;
+    }
+
+    private static boolean matchesExplicitTxNaming(String existingName, String tgPrefix) {
+        if (existingName == null || existingName.isEmpty()) {
+            return false;
+        }
+        String upper = existingName.toUpperCase(Locale.ROOT);
+        String tgUpper = tgPrefix.toUpperCase(Locale.ROOT);
+        return upper.matches("^" + java.util.regex.Pattern.quote(tgUpper) + "_?T\\d+.*");
+    }
+
+    private static String formatNamingPattern(
+            String pattern,
+            String tg,
+            int txIdx,
+            int seq,
+            String action,
+            String pathSlug,
+            String method) {
+        String nn = String.format(Locale.ROOT, "%02d", Math.max(1, txIdx));
+        String sq = String.format(Locale.ROOT, "%02d", Math.max(1, seq));
+        String slug = (pathSlug == null || pathSlug.isEmpty()) ? "req" : pathSlug;
+        String act = (action == null || action.isEmpty()) ? "Step" : action;
+        String meth = (method == null || method.isEmpty()) ? "GET" : method.toUpperCase(Locale.ROOT);
+        return pattern
+                .replace("{tg}", tg)
+                .replace("{thread_group}", tg)
+                .replace("{nn}", nn)
+                .replace("{seq}", sq)
+                .replace("{Action}", act)
+                .replace("{action}", act)
+                .replace("{path}", slug)
+                .replace("{METHOD}", meth)
+                .replace("{method}", meth);
+    }
+
+    private static String sanitizeIdentifier(String raw, String fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String cleaned = raw.trim().replaceAll("[^a-zA-Z0-9_]+", "_").replaceAll("^_+|_+$", "");
+        return cleaned.isEmpty() ? fallback : cleaned;
     }
 
     public int revertCorrelation(

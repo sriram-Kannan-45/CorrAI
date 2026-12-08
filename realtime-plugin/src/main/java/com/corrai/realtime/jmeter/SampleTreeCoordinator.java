@@ -3,10 +3,15 @@ package com.corrai.realtime.jmeter;
 import com.corrai.realtime.jmeter.LiveModels.LiveSamplePayload;
 import java.net.URL;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.Enumeration;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -60,6 +65,9 @@ public final class SampleTreeCoordinator {
     private final Deque<PendingSample> pendingSamples = new ArrayDeque<>();
     private final Deque<PendingNode> pendingNodes = new ArrayDeque<>();
     private final Map<String, JMeterTreeNode> pairedNodes = new LinkedHashMap<>();
+    private final List<JMeterTreeNode> recordedSamplerNodes = new ArrayList<>();
+    private final Set<JMeterTreeNode> recordedSamplerNodeSet =
+            Collections.newSetFromMap(new IdentityHashMap<>());
     private final BiConsumer<LiveSamplePayload, JMeterTreeNode> pairedConsumer;
     private final ScheduledExecutorService flushTimer =
             Executors.newSingleThreadScheduledExecutor(
@@ -79,6 +87,8 @@ public final class SampleTreeCoordinator {
             pendingSamples.clear();
             pendingNodes.clear();
             pairedNodes.clear();
+            recordedSamplerNodes.clear();
+            recordedSamplerNodeSet.clear();
             seqCounter = 0;
         }
     }
@@ -86,6 +96,12 @@ public final class SampleTreeCoordinator {
     public Map<String, JMeterTreeNode> getPairedNodesSnapshot() {
         synchronized (lock) {
             return new LinkedHashMap<>(pairedNodes);
+        }
+    }
+
+    public List<JMeterTreeNode> getRecordedSamplerNodesSnapshot() {
+        synchronized (lock) {
+            return new ArrayList<>(recordedSamplerNodes);
         }
     }
 
@@ -141,6 +157,9 @@ public final class SampleTreeCoordinator {
 
         PendingSample matchedSample = null;
         synchronized (lock) {
+            if (recordedSamplerNodeSet.add(node)) {
+                recordedSamplerNodes.add(node);
+            }
             matchedSample = findMatchingSample(label, method, pathHint);
             if (matchedSample != null) {
                 pendingSamples.remove(matchedSample);
@@ -182,6 +201,12 @@ public final class SampleTreeCoordinator {
                 return n;
             }
         }
+        String normLabel = stripNumericLabelSuffix(label);
+        for (PendingNode n : pendingNodes) {
+            if (!normLabel.isEmpty() && normLabel.equals(stripNumericLabelSuffix(n.label))) {
+                return n;
+            }
+        }
         for (PendingNode n : pendingNodes) {
             if (!method.isEmpty()
                     && method.equalsIgnoreCase(n.method)
@@ -199,6 +224,12 @@ public final class SampleTreeCoordinator {
                 return s;
             }
         }
+        String normLabel = stripNumericLabelSuffix(label);
+        for (PendingSample s : pendingSamples) {
+            if (!normLabel.isEmpty() && normLabel.equals(stripNumericLabelSuffix(s.label))) {
+                return s;
+            }
+        }
         for (PendingSample s : pendingSamples) {
             if (!method.isEmpty()
                     && method.equalsIgnoreCase(s.method)
@@ -208,6 +239,13 @@ public final class SampleTreeCoordinator {
             }
         }
         return null;
+    }
+
+    private static String stripNumericLabelSuffix(String label) {
+        if (label == null || label.isEmpty()) {
+            return "";
+        }
+        return label.replaceFirst("-\\d+$", "");
     }
 
     private static void enrichFromSamplerNode(
@@ -319,6 +357,14 @@ public final class SampleTreeCoordinator {
         int qIdx = path.indexOf('?');
         if (qIdx >= 0) {
             path = path.substring(0, qIdx);
+        }
+        int hashIdx = path.indexOf('#');
+        if (hashIdx >= 0) {
+            path = path.substring(0, hashIdx);
+        }
+        int semiIdx = path.indexOf(';');
+        if (semiIdx >= 0) {
+            path = path.substring(0, semiIdx);
         }
         return path;
     }

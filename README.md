@@ -8,7 +8,7 @@ Record your JMeter XML JTL files, run **CorrelateIQ** directly from JMeter (**To
 
 ## Key Features
 
-- **Real-Time Auto-Correlation During Recording**: Enable **Tools → CorrAI Real-Time Auto-Correlation...** (or add **Listener → CorrAI Real-Time Auto-Correlator** under **HTTP(S) Test Script Recorder**) to detect dynamic values and inject `JSONPostProcessor`, `HtmlExtractor` (CSS Selector), `BoundaryExtractor`, and `RegexExtractor` + `${dc_*}` replacements live during a single recording session.
+- **Real-Time Auto-Correlation During Recording**: Starts automatically in the background whenever JMeter's **HTTP(S) Test Script Recorder** starts/stops (no **Tools** menu clutter required; optional **Listener → CorrAI Real-Time Auto-Correlator** opens live controls if desired) to detect genuinely dynamic values (`>= 4` chars, ignoring simple 1–3 digit numbers) and inject `JSONPostProcessor`, `HtmlExtractor` (CSS Selector), `BoundaryExtractor`, and `RegexExtractor` + `${dc_*}` replacements live during recording.
 - **Direct JMeter Plugin**: Runs right inside Apache JMeter (`5.6.x`) with scrollable UIs — no manual background service setup required.
 - **Offline Dual-Run & Single-Run Modes**: Compare **Run 1** vs **Run 2** XML JTLs, or provide only **Run 1** for single-run / same-day token correlation.
 - **Filter Preview (`Inspect Filters`)**: Inspect discovered hosts and filter rules before running correlation.
@@ -34,32 +34,35 @@ python -m venv .venv
 
 *(Linux/macOS: `python3 -m venv .venv && ./.venv/bin/python -m pip install -e .`)*
 
-### 2. Copy the Plugin JARs into JMeter
+### 2. Copy the Plugin JAR into JMeter
 
-Copy **both** JARs into your Apache JMeter `lib/ext` folder:
-- [`dist/corrai-realtime-plugin.jar`](dist/corrai-realtime-plugin.jar) — **Real-Time Auto-Correlation** during HTTP(S) recording (`Tools → CorrAI Real-Time Auto-Correlation...`)
-- [`dist/correlateiq-jmeter-plugin.jar`](dist/correlateiq-jmeter-plugin.jar) — **Offline JTL-to-JMX** correlation (`Tools → CorrelateIQ Auto-Correlate...`)
+Copy [`dist/corrai-realtime-plugin.jar`](dist/corrai-realtime-plugin.jar) into your Apache JMeter `lib/ext` folder (**no** extra Tools-menu JAR needed for Real-Time Auto-Correlation):
+- [`dist/corrai-realtime-plugin.jar`](dist/corrai-realtime-plugin.jar) — **Real-Time Auto-Correlation** during HTTP(S) recording (auto-armed in the background)
+- *(Optional offline JTL-to-JMX mode)* [`dist/correlateiq-jmeter-plugin.jar`](dist/correlateiq-jmeter-plugin.jar) — **Offline JTL-to-JMX** correlation (`Tools → CorrelateIQ Auto-Correlate...`)
 
 ```powershell
-Copy-Item .\dist\correlateiq-jmeter-plugin.jar "<JMETER_PATH>\lib\ext\" -Force
 Copy-Item .\dist\corrai-realtime-plugin.jar "<JMETER_PATH>\lib\ext\" -Force
 ```
 
-Or run this in PowerShell inside the `CorrAI` folder to **auto-find JMeter on any Windows laptop** and copy both JARs automatically:
+Or run this in PowerShell inside the `CorrAI` folder to **auto-find JMeter on any Windows laptop** and copy `corrai-realtime-plugin.jar` automatically:
 
 ```powershell
-$d=[Environment]::GetFolderPath('Desktop'); $j=(@($env:JMETER_HOME,(Get-Command jmeter -EA 0|%{Split-Path(Split-Path $_.Source -Parent) -Parent}))+(@($HOME,$d,(Join-Path $HOME Downloads),(Join-Path $HOME Desktop),'C:\','D:\','E:\','C:\Program Files','C:\tools')|?{Test-Path $_}|%{Get-ChildItem $_ -Dir -Filter '*jmeter*' -Depth 2 -EA 0|%{$_.FullName}})|?{$_ -and (Test-Path (Join-Path $_ 'lib\ext\ApacheJMeter_core.jar'))}|Select -Unique); if(!$j){throw 'JMeter not found. Set JMETER_HOME and retry.'}; $j|%{Copy-Item 'dist\correlateiq-jmeter-plugin.jar' (Join-Path $_ 'lib\ext\correlateiq-jmeter-plugin.jar') -Force -Verbose; Copy-Item 'dist\corrai-realtime-plugin.jar' (Join-Path $_ 'lib\ext\corrai-realtime-plugin.jar') -Force -Verbose}
+$d=[Environment]::GetFolderPath('Desktop'); $j=(@($env:JMETER_HOME,(Get-Command jmeter -EA 0|%{Split-Path(Split-Path $_.Source -Parent) -Parent}))+(@($HOME,$d,(Join-Path $HOME Downloads),(Join-Path $HOME Desktop),'C:\','D:\','E:\','C:\Program Files','C:\tools')|?{Test-Path $_}|%{Get-ChildItem $_ -Dir -Filter '*jmeter*' -Depth 2 -EA 0|%{$_.FullName}})|?{$_ -and (Test-Path (Join-Path $_ 'lib\ext\ApacheJMeter_core.jar'))}|Select -Unique); if(!$j){throw 'JMeter not found. Set JMETER_HOME and retry.'}; $j|%{Copy-Item 'dist\corrai-realtime-plugin.jar' (Join-Path $_ 'lib\ext\corrai-realtime-plugin.jar') -Force -Verbose}
 ```
 
 ### 3. Run in Apache JMeter
 
-#### Real-Time Auto-Correlation (One-Click During Recording)
+#### Real-Time Auto-Correlation, Parameterization & Naming (Automatic During Recording)
 
-1. Open **Apache JMeter**.
-2. Open **Tools → CorrAI Real-Time Auto-Correlation...** and click **▶ Start** (defaults to proxy port `8888`, or start JMeter's own **HTTP(S) Test Script Recorder** — CorrAI auto-arms automatically).
-3. Perform your workflow normally in a browser configured to proxy through JMeter (`localhost:8888`).
-4. CorrAI analyzes each HTTP request/response live in real time, injects `JSONPostProcessor`, `HtmlExtractor`, `BoundaryExtractor`, or `RegexExtractor` under the source samplers, and replaces hardcoded dynamic values (`${dc_*}` / `${__time(...)}`) directly in the recorded Test Plan.
-5. Click **■ Stop** when done.
+1. Open **Apache JMeter** and create your **Thread Group**, **Transaction Controller**s for each flow, and **HTTP(S) Test Script Recorder** normally.
+2. Click **Start** on JMeter's **HTTP(S) Test Script Recorder**:
+   - CorrAI starts automatically in the background (completely hidden, so your HTTP Samplers and JMeter **Recorder: Transactions Control** popup remain unobstructed).
+   - *(Optional)* Add/select **CorrAI Real-Time Auto-Correlator** under **HTTP(S) Test Script Recorder** → **Open CorrAI Live Window...** → **Settings** anytime to customize `Script Prefix` (default `SCR01`), `Tx Pattern` (`{tg}_T{nn}`), `Sampler Pattern` (`{tg}_T{nn}_R{seq}`), `Param Mode` (`csv`/`udv`), or host filters.
+3. Record each flow across your Transaction Controllers normally (`localhost:8888`). CorrAI continuously:
+   - Injects `JSONPostProcessor`, `HtmlExtractor`, `BoundaryExtractor`, or `RegexExtractor` (`EX_dc_*`) and replaces truly dynamic values (`${dc_*}`, `${__time(...)}`) — skipping simple 1–3 digit values (`1`, `10`, `100`, etc.) and unverified static strings.
+   - Renames elements cleanly (`SCR01`, `SCR01_T01`, `SCR01_T01_R01`) and filters out images (`.jpg`, `.png`, `.gif`, `.svg`, `.webp`), styles/scripts (`.css`, `.js`), fonts, and third-party analytics noise.
+   - Writes user-input variables (`${dp_*}`) to `data/users.csv` via `CSVDataSet` (or UDVs on stop).
+4. Click **Stop** on JMeter's Recorder when finished — CorrAI sweeps any residual static assets, adds `Test Plan` endpoint User Defined Variables (`dp_host`, `dp_port`, `dp_protocol`, `dp_filepath`) & `HTTP Request Defaults` (without adding `dp_rampup` / `*_thread` / `*_iteration` variables), and cleanly shuts down the session.
 
 #### Offline JTL Mode (Optional)
 

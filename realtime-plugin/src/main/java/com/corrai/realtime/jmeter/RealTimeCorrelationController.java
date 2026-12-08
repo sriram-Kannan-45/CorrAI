@@ -3,11 +3,13 @@ package com.corrai.realtime.jmeter;
 import com.corrai.realtime.jmeter.LiveModels.CorrelationSummary;
 import com.corrai.realtime.jmeter.LiveModels.ExtractorSpec;
 import com.corrai.realtime.jmeter.LiveModels.LiveSamplePayload;
+import com.corrai.realtime.jmeter.LiveModels.ParameterSpec;
 import com.corrai.realtime.jmeter.LiveModels.RealtimeFilterConfig;
 import com.corrai.realtime.jmeter.LiveModels.ReplacementSpec;
 import com.corrai.realtime.jmeter.LiveModels.SampleAnalysisResponse;
 import com.corrai.realtime.jmeter.LiveModels.WorkerResponse;
 import com.corrai.realtime.jmeter.LiveTreeMutator.ApplyOutcome;
+import com.corrai.realtime.jmeter.LiveTreeMutator.LiveSessionState;
 import com.corrai.realtime.jmeter.LiveTreeMutator.MutationRecord;
 import java.awt.event.ActionEvent;
 import java.io.File;
@@ -101,7 +103,11 @@ public final class RealTimeCorrelationController {
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
     private final List<MutationRecord> mutationHistory =
             java.util.Collections.synchronizedList(new ArrayList<>());
+    private final LiveTreeMutator.LiveSessionState liveSessionState =
+            new LiveTreeMutator.LiveSessionState();
     private final Map<String, CorrelationSummary> correlationsById =
+            java.util.Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Map<String, ParameterSpec> parametersById =
             java.util.Collections.synchronizedMap(new LinkedHashMap<>());
     private final Map<String, String> sampleLabelsById =
             java.util.Collections.synchronizedMap(new LinkedHashMap<>());
@@ -117,7 +123,8 @@ public final class RealTimeCorrelationController {
     private volatile int filteredCount = 0;
     private volatile File exeOverride;
     private volatile File configOverride;
-    private volatile RealtimeFilterConfig filterConfig = new RealtimeFilterConfig();
+    private volatile RealtimeFilterConfig filterConfig =
+            RealtimeFilterConfig.loadSavedDefaults();
     private volatile JMeterTreeModel activeTreeModel;
     private volatile ProxyControl activeProxyControl;
     private volatile ExecutorService analysisExecutor;
@@ -210,6 +217,16 @@ public final class RealTimeCorrelationController {
         }
     }
 
+    public List<ParameterSpec> getParametersSnapshot() {
+        synchronized (parametersById) {
+            return new ArrayList<>(parametersById.values());
+        }
+    }
+
+    public LiveSessionState getLiveSessionState() {
+        return liveSessionState;
+    }
+
     public List<String> getLogsSnapshot() {
         synchronized (logBuffer) {
             return new ArrayList<>(logBuffer);
@@ -251,6 +268,7 @@ public final class RealTimeCorrelationController {
     public void setFilterConfig(RealtimeFilterConfig cfg) {
         if (cfg != null) {
             this.filterConfig = cfg;
+            cfg.savePreferences();
         }
     }
 
@@ -343,7 +361,7 @@ public final class RealTimeCorrelationController {
                     }
                     proxyWatcherTimer =
                             new Timer(
-                                    750,
+                                    250,
                                     e -> {
                                         if (autoEnabled) {
                                             attachListenerToExistingRecorders(treeModel);
@@ -428,6 +446,7 @@ public final class RealTimeCorrelationController {
         this.activeTreeModel = treeModel;
 
         clearSessionData();
+        mutator.stashRecordingConflictingUdvs(treeModel, liveSessionState);
         appendLog("Starting Python CorrAI real-time engine...");
         engineClient.start(exeOverride, configOverride, filterConfig);
         appendLog("Connected to Python engine (" + engineClient.getExecutableDisplay() + ")");
@@ -601,6 +620,8 @@ public final class RealTimeCorrelationController {
                 return;
             }
             clearSessionData();
+            mutator.stashRecordingConflictingUdvs(
+                    this.activeTreeModel, liveSessionState);
             if (treeModel != null) {
                 List<JMeterTreeNode> proxies = treeModel.getNodesOfType(ProxyControl.class);
                 if (!proxies.isEmpty() && proxies.get(0).getUserObject() instanceof ProxyControl) {
@@ -655,6 +676,8 @@ public final class RealTimeCorrelationController {
         recordingActive = false;
         ExecutorService exec = this.analysisExecutor;
         this.analysisExecutor = null;
+        final JMeterTreeModel finalModel = this.activeTreeModel;
+        final List<JMeterTreeNode> recordedSnapshot = coordinator.getRecordedSamplerNodesSnapshot();
 
         Thread stopThread =
                 new Thread(
@@ -665,6 +688,24 @@ public final class RealTimeCorrelationController {
                                     exec.awaitTermination(8, TimeUnit.SECONDS);
                                 } catch (InterruptedException ie) {
                                     Thread.currentThread().interrupt();
+                                }
+                            }
+                            if (finalModel != null) {
+                                try {
+                                    int swept =
+                                            mutator.finalizeSessionOnStop(
+                                                    finalModel,
+                                                    liveSessionState,
+                                                    filterConfig,
+                                                    recordedSnapshot);
+                                    if (swept > 0) {
+                                        appendLog(
+                                                "Finalized script: removed "
+                                                        + swept
+                                                        + " residual static asset(s) & configured ThreadGroup/Defaults.");
+                                    }
+                                } catch (Exception ex) {
+                                    appendLog("Warning finalizing recorded plan: " + ex.getMessage());
                                 }
                             }
                             if (engineClient.isRunning()) {
@@ -687,6 +728,15 @@ public final class RealTimeCorrelationController {
                         "CorrAI-StopSession");
         stopThread.setDaemon(true);
         stopThread.start();
+    }
+
+    /** Test/CLI helper: synchronously run stop-time script finalization on the current tree model. */
+    public int finalizeSessionNowForTest(JMeterTreeModel treeModel) {
+        return mutator.finalizeSessionOnStop(
+                treeModel,
+                liveSessionState,
+                filterConfig,
+                coordinator.getRecordedSamplerNodesSnapshot());
     }
 
     public void onSampleOccurred(JMeterTreeModel treeModel, SampleResult result) {
@@ -720,16 +770,31 @@ public final class RealTimeCorrelationController {
             filteredCount++;
         }
 
-        if (resp.kept && (!resp.addExtractors.isEmpty() || !resp.replacements.isEmpty())) {
-            ApplyOutcome outcome =
-                    mutator.applyAnalysis(
-                            treeModel,
-                            resp,
-                            coordinator.getPairedNodesSnapshot(),
-                            mutationHistory);
-            for (String note : outcome.notes) {
-                appendLog("Note: " + note);
-            }
+        ApplyOutcome outcome =
+                mutator.applyAnalysis(
+                        treeModel,
+                        resp,
+                        coordinator.getPairedNodesSnapshot(),
+                        mutationHistory,
+                        liveSessionState,
+                        filterConfig);
+        if (outcome.removedFilteredNode) {
+            appendLog(
+                    String.format(
+                            "  [filtered] Removed noise sample [%s] (%s)",
+                            payload.label,
+                            resp.filterRule));
+        }
+        if (outcome.assignedSamplerName != null && !outcome.assignedSamplerName.isEmpty()) {
+            sampleLabelsById.put(payload.sampleId, outcome.assignedSamplerName);
+        }
+        for (String note : outcome.notes) {
+            appendLog("Note: " + note);
+        }
+        if (outcome.writtenUsersCsvFile != null) {
+            appendLog("Updated users CSV: " + outcome.writtenUsersCsvFile.getAbsolutePath());
+        }
+        if (resp.kept) {
             for (ExtractorSpec ext : resp.addExtractors) {
                 appendLog(
                         String.format(
@@ -743,7 +808,8 @@ public final class RealTimeCorrelationController {
             for (ReplacementSpec rep : resp.replacements) {
                 appendLog(
                         String.format(
-                                "  -> replaced %s in %s.%s on [%s] with %s",
+                                "  -> %s %s in %s.%s on [%s] with %s",
+                                rep.isParameter ? "parameterized" : "replaced",
                                 shorten(rep.literalValue, 22),
                                 rep.location,
                                 rep.fieldName,
@@ -762,6 +828,11 @@ public final class RealTimeCorrelationController {
         for (CorrelationSummary corr : resp.correlations) {
             correlationsById.put(corr.id, corr);
             notifyCorrelationUpdated(corr);
+        }
+        if (resp.parameters != null) {
+            for (ParameterSpec p : resp.parameters) {
+                parametersById.put(p.id, p);
+            }
         }
         notifyStateChanged();
         return resp;
@@ -797,8 +868,10 @@ public final class RealTimeCorrelationController {
 
     public void clearSessionData() {
         coordinator.reset();
+        liveSessionState.reset();
         mutationHistory.clear();
         correlationsById.clear();
+        parametersById.clear();
         sampleLabelsById.clear();
         logBuffer.clear();
         keptCount = 0;
@@ -933,7 +1006,7 @@ public final class RealTimeCorrelationController {
         treeModel.addComponent(cache, testPlanNode);
     }
 
-    private static JMeterTreeNode ensureThreadGroup(
+    private JMeterTreeNode ensureThreadGroup(
             JMeterTreeModel treeModel, JMeterTreeNode testPlanNode)
             throws IllegalUserActionException {
         List<JMeterTreeNode> groups = treeModel.getNodesOfType(ThreadGroup.class);
@@ -948,7 +1021,13 @@ public final class RealTimeCorrelationController {
         loop.setProperty(TestElement.TEST_CLASS, LoopController.class.getName());
 
         ThreadGroup tg = new ThreadGroup();
-        tg.setName("SCR01_Recorded");
+        String defaultTg =
+                (filterConfig != null
+                                && filterConfig.scriptPrefix != null
+                                && !filterConfig.scriptPrefix.trim().isEmpty())
+                        ? filterConfig.scriptPrefix.trim()
+                        : LiveTreeMutator.DEFAULT_SCRIPT_PREFIX;
+        tg.setName(defaultTg);
         tg.setNumThreads(1);
         tg.setRampUp(1);
         tg.setSamplerController(loop);

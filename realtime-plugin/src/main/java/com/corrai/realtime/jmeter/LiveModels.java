@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.prefs.Preferences;
 
 /**
  * Jackson data transfer objects matching {@code correlateiq/realtime.py} NDJSON payloads.
@@ -140,7 +141,37 @@ public final class LiveModels {
         @JsonProperty("is_client_function")
         public boolean isClientFunction = false;
 
+        @JsonProperty("is_parameter")
+        public boolean isParameter = false;
+
         public String reason = "";
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static final class ParameterSpec {
+        public String id = "";
+        public String field = "";
+
+        @JsonProperty("run1_value")
+        public String run1Value = "";
+
+        @JsonProperty("run2_value")
+        public String run2Value = "";
+
+        @JsonProperty("used_in_requests")
+        public List<Integer> usedInRequests = new ArrayList<>();
+
+        public String reason = "";
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static final class EndpointDefaultsSpec {
+        public String protocol = "";
+        public String host = "";
+        public String port = "";
+
+        @JsonProperty("matches_default")
+        public boolean matchesDefault = true;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -214,6 +245,20 @@ public final class LiveModels {
 
         public List<ReplacementSpec> replacements = new ArrayList<>();
         public List<CorrelationSummary> correlations = new ArrayList<>();
+        public List<ParameterSpec> parameters = new ArrayList<>();
+
+        @JsonProperty("endpoint_defaults")
+        public EndpointDefaultsSpec endpointDefaults;
+
+        @JsonProperty("sampler_action")
+        public String samplerAction = "";
+
+        @JsonProperty("sampler_path_slug")
+        public String samplerPathSlug = "";
+
+        @JsonProperty("users_csv")
+        public String usersCsv = "";
+
         public List<String> warnings = new ArrayList<>();
 
         @JsonProperty("latency_ms")
@@ -235,18 +280,74 @@ public final class LiveModels {
         @JsonProperty("correlation_count")
         public int correlationCount;
 
+        @JsonProperty("parameter_count")
+        public int parameterCount;
+
         public Map<String, String> paths = new LinkedHashMap<>();
     }
 
     /**
-     * Real-time recording session options sent via {@code start_session.config_overrides}.
+     * Real-time recording session options sent via {@code start_session.config_overrides}
+     * and persisted across JMeter sessions.
      */
     public static final class RealtimeFilterConfig {
+        private static final Preferences PREFS =
+                Preferences.userNodeForPackage(RealtimeFilterConfig.class);
+
         public String includeHosts = "";
         public String excludeHosts = "";
         public boolean detectClientFunctions = true;
         public boolean preferCssAndBoundary = true;
         public boolean correlateCookies = false;
+        public boolean autoParameterize = true;
+        public String paramMode = "csv";
+        public String csvFilename = "data/users.csv";
+        public boolean autoNaming = true;
+        public String scriptPrefix = "SCR01";
+        public String transactionPattern = "{tg}_T{nn}";
+        public String samplerPattern = "{tg}_T{nn}_R{seq}";
+        public boolean removeFilteredSamplers = true;
+        public boolean hideWhileRecording = true;
+
+        public static RealtimeFilterConfig loadSavedDefaults() {
+            RealtimeFilterConfig cfg = new RealtimeFilterConfig();
+            cfg.includeHosts = PREFS.get("rt.includeHosts", "");
+            cfg.excludeHosts = PREFS.get("rt.excludeHosts", "");
+            cfg.detectClientFunctions = PREFS.getBoolean("rt.detectClientFunctions", true);
+            cfg.preferCssAndBoundary = PREFS.getBoolean("rt.preferCssAndBoundary", true);
+            cfg.correlateCookies = PREFS.getBoolean("rt.correlateCookies", false);
+            cfg.autoParameterize = PREFS.getBoolean("rt.autoParameterize", true);
+            cfg.paramMode = PREFS.get("rt.paramMode", "csv");
+            cfg.csvFilename = PREFS.get("rt.csvFilename", "data/users.csv");
+            cfg.autoNaming = PREFS.getBoolean("rt.autoNaming", true);
+            cfg.scriptPrefix = PREFS.get("rt.v2.scriptPrefix", "SCR01");
+            cfg.transactionPattern = PREFS.get("rt.v2.transactionPattern", "{tg}_T{nn}");
+            cfg.samplerPattern = PREFS.get("rt.v2.samplerPattern", "{tg}_T{nn}_R{seq}");
+            cfg.removeFilteredSamplers = PREFS.getBoolean("rt.removeFilteredSamplers", true);
+            cfg.hideWhileRecording = PREFS.getBoolean("rt.hideWhileRecording", true);
+            return cfg;
+        }
+
+        public void savePreferences() {
+            PREFS.put("rt.includeHosts", safe(includeHosts));
+            PREFS.put("rt.excludeHosts", safe(excludeHosts));
+            PREFS.putBoolean("rt.detectClientFunctions", detectClientFunctions);
+            PREFS.putBoolean("rt.preferCssAndBoundary", preferCssAndBoundary);
+            PREFS.putBoolean("rt.correlateCookies", correlateCookies);
+            PREFS.putBoolean("rt.autoParameterize", autoParameterize);
+            PREFS.put("rt.paramMode", safe(paramMode).isEmpty() ? "csv" : safe(paramMode));
+            PREFS.put("rt.csvFilename", safe(csvFilename).isEmpty() ? "data/users.csv" : safe(csvFilename));
+            PREFS.putBoolean("rt.autoNaming", autoNaming);
+            PREFS.put("rt.v2.scriptPrefix", safe(scriptPrefix).isEmpty() ? "SCR01" : safe(scriptPrefix));
+            PREFS.put(
+                    "rt.v2.transactionPattern",
+                    safe(transactionPattern).isEmpty() ? "{tg}_T{nn}" : safe(transactionPattern));
+            PREFS.put(
+                    "rt.v2.samplerPattern",
+                    safe(samplerPattern).isEmpty() ? "{tg}_T{nn}_R{seq}" : safe(samplerPattern));
+            PREFS.putBoolean("rt.removeFilteredSamplers", removeFilteredSamplers);
+            PREFS.putBoolean("rt.hideWhileRecording", hideWhileRecording);
+        }
 
         public Map<String, Object> toConfigOverrides() {
             Map<String, Object> overrides = new LinkedHashMap<>();
@@ -269,8 +370,30 @@ public final class LiveModels {
             realtime.put("detect_client_functions", detectClientFunctions);
             realtime.put("prefer_css_and_boundary", preferCssAndBoundary);
             realtime.put("correlate_cookies", correlateCookies);
+            realtime.put("auto_parameterize", autoParameterize);
+            realtime.put("parameterization_mode", safe(paramMode).isEmpty() ? "csv" : paramMode);
+            realtime.put("auto_naming", autoNaming);
+            realtime.put("script_prefix", safe(scriptPrefix).isEmpty() ? "SCR01" : scriptPrefix);
+            realtime.put(
+                    "transaction_pattern",
+                    safe(transactionPattern).isEmpty() ? "{tg}_T{nn}" : transactionPattern);
+            realtime.put(
+                    "sampler_pattern",
+                    safe(samplerPattern).isEmpty() ? "{tg}_T{nn}_R{seq}" : samplerPattern);
+            realtime.put("remove_filtered_samplers", removeFilteredSamplers);
             overrides.put("realtime", realtime);
+
+            Map<String, Object> parameterization = new LinkedHashMap<>();
+            parameterization.put("mode", safe(paramMode).isEmpty() ? "csv" : paramMode);
+            parameterization.put(
+                    "csv_filename", safe(csvFilename).isEmpty() ? "data/users.csv" : csvFilename);
+            overrides.put("parameterization", parameterization);
+
             return overrides;
+        }
+
+        private static String safe(String val) {
+            return val == null ? "" : val.trim();
         }
 
         private static List<String> splitCommaValues(String raw) {

@@ -115,7 +115,22 @@ def test_realtime_incremental_correlation_all_extractors_and_false_positives() -
     rep_vars = {rep.replacement for rep in r1.replacements}
     assert "${dc_csrf_token}" in rep_vars
     assert "${dc_x_xsrf_token}" in rep_vars
-    assert all("alice" not in rep.literal_value for rep in r1.replacements)
+    assert all("alice" not in rep.literal_value for rep in r1.replacements if not rep.is_parameter)
+    assert any(
+        rep.is_parameter
+        and rep.replacement == "${dp_username}"
+        and rep.literal_value == "alice"
+        for rep in r1.replacements
+    )
+    assert len(r1.parameters) == 1
+    assert r1.parameters[0].field == "dp_username"
+    assert r1.parameters[0].run1_value == "alice"
+    assert r1.users_csv == "dp_username\nalice\nalice\n"
+    assert r1.endpoint_defaults is not None
+    assert r1.endpoint_defaults.host == "app.example.local"
+    assert r1.endpoint_defaults.protocol == "https"
+    assert r1.endpoint_defaults.port == "443"
+    assert r1.sampler_path_slug == "login"
 
     # 3. POST /api/order: uses JWT (Bearer), ticket (query), nonce (JSON), bookingCode (path),
     #    plus client epoch ms timestamp and static "enterprise" (false positive must be ignored!)
@@ -362,3 +377,76 @@ def test_realtime_throughput_50_samples_is_fast() -> None:
         total_ms += res.latency_ms
     assert len(session.correlations) == 49
     assert total_ms < 2000.0
+
+
+def test_realtime_ignores_simple_numbers_and_filters_images() -> None:
+    cfg = CorrelateConfig.load()
+    assert cfg.realtime.script_prefix == "SCR01"
+    assert cfg.realtime.transaction_pattern == "{tg}_T{nn}"
+    assert cfg.realtime.sampler_pattern == "{tg}_T{nn}_R{seq}"
+
+    session = RealTimeSession(cfg)
+    host = "https://shop.example.local"
+    base_hdr = "Host: shop.example.local\nUser-Agent: Mozilla/5.0\n"
+
+    # Images (.jpg / .PNG with query strings) must always be filtered out cleanly
+    for img_path in ("/iphone1.jpg", "/assets/BANNER.PNG?size=large"):
+        res = session.process_sample(
+            LiveSamplePayload(
+                sample_id=f"img_{img_path}",
+                ts=1700000000000,
+                t=15,
+                label=img_path,
+                rc="200",
+                url=f"{host}{img_path}",
+                method="GET",
+                request_header_raw=base_hdr,
+                response_header_raw="HTTP/1.1 200 OK\nContent-Type: image/jpeg\n",
+                response_data="",
+            )
+        )
+        assert res.kept is False
+        assert res.filter_rule.startswith("exclude_extensions:")
+
+    # Response with simple 1-, 2-, 3-digit numbers & static plain words must not false-correlate
+    s_boot = LiveSamplePayload(
+        sample_id="s_boot",
+        ts=1700000000100,
+        t=25,
+        label="/catalog",
+        rc="200",
+        url=f"{host}/catalog",
+        method="GET",
+        request_header_raw=base_hdr + "Accept: text/html\n",
+        response_header_raw=(
+            "HTTP/1.1 200 OK\nContent-Type: text/html\nX-Flag: plain\nX-Version: 10\n"
+        ),
+        response_data=(
+            '<html><body><form>'
+            '<input type="hidden" name="page" value="1" />'
+            '<input type="hidden" name="limit" value="10" />'
+            '<input type="hidden" name="code" value="250" />'
+            '<input type="text" name="country" value="India" />'
+            '</form></body></html>'
+        ),
+    )
+    assert session.process_sample(s_boot).kept is True
+
+    s_next = LiveSamplePayload(
+        sample_id="s_next",
+        ts=1700000000500,
+        t=30,
+        label="/search",
+        rc="200",
+        url=f"{host}/search?page=1&limit=10&code=250&country=India&flag=plain",
+        method="GET",
+        request_header_raw=base_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"count":10,"step":1,"status":"200","msg":"done"}',
+    )
+    r_next = session.process_sample(s_next)
+    assert r_next.kept is True
+    assert r_next.add_extractors == []
+    assert r_next.replacements == []
+    assert session.correlations == []
+

@@ -159,16 +159,14 @@ public final class CorrelateIQPluginTest {
         assertCount(tree, RegexExtractor.class, 1, "RegexExtractor");
         assertCount(tree, JSONPostProcessor.class, 1, "JSONPostProcessor");
 
-        // Verify SCR01 ThreadGroup, SCR01_thread/SCR01_iteration, dp_protocol/dp_host/dp_port,
+        // Verify SCR01 ThreadGroup, dp_protocol/dp_host/dp_port,
         // dp_filepath BeanShell UDV, ${dp_filepath}/data/users.csv, SCR01_T01_R01_<path>,
         // and extractor TestPlan.comments with Match No. and Match Count.
         TestPlan tp = singleElement(tree, TestPlan.class, "TestPlan");
         Map<String, String> udvs = tp.getUserDefinedVariables();
-        assertTrue("1".equals(udvs.get("SCR01_thread")),
-                "Missing SCR01_thread UDV (found keys: " + udvs.keySet() + ")");
-        assertTrue("1".equals(udvs.get("SCR01_iteration")),
-                "Missing SCR01_iteration UDV (found keys: " + udvs.keySet() + ")");
-        assertTrue("1".equals(udvs.get("dp_rampup")), "Missing dp_rampup UDV");
+        assertTrue(!udvs.containsKey("SCR01_thread"), "SCR01_thread UDV must not exist");
+        assertTrue(!udvs.containsKey("SCR01_iteration"), "SCR01_iteration UDV must not exist");
+        assertTrue(!udvs.containsKey("dp_rampup"), "dp_rampup UDV must not exist");
         assertTrue("http".equals(udvs.get("dp_protocol")),
                 "Expected dp_protocol=http, got " + udvs.get("dp_protocol"));
         assertTrue("app.example.local".equals(udvs.get("dp_host")),
@@ -200,11 +198,11 @@ public final class CorrelateIQPluginTest {
 
         ThreadGroup tg = singleElement(tree, ThreadGroup.class, "ThreadGroup");
         assertTrue("SCR01".equals(tg.getName()), "Expected ThreadGroup SCR01, got " + tg.getName());
-        assertTrue("${SCR01_thread}".equals(tg.getPropertyAsString("ThreadGroup.num_threads")),
+        assertTrue("1".equals(tg.getPropertyAsString("ThreadGroup.num_threads")),
                 "Unexpected num_threads: " + tg.getPropertyAsString("ThreadGroup.num_threads"));
-        assertTrue("${dp_rampup}".equals(tg.getPropertyAsString("ThreadGroup.ramp_time")),
+        assertTrue("1".equals(tg.getPropertyAsString("ThreadGroup.ramp_time")),
                 "Unexpected ramp_time: " + tg.getPropertyAsString("ThreadGroup.ramp_time"));
-        assertTrue("${SCR01_iteration}".equals(
+        assertTrue("1".equals(
                 tg.getSamplerController().getPropertyAsString("LoopController.loops")),
                 "Unexpected LoopController.loops");
 
@@ -268,11 +266,11 @@ public final class CorrelateIQPluginTest {
         ThreadGroup customTg = singleElement(customTree, ThreadGroup.class, "ThreadGroup");
         assertTrue("SCR02".equals(customTg.getName()), "Expected SCR02, got " + customTg.getName());
         TestPlan customTp = singleElement(customTree, TestPlan.class, "TestPlan");
-        assertTrue("1".equals(customTp.getUserDefinedVariables().get("SCR02_thread")),
-                "Expected SCR02_thread UDV");
-        assertTrue("${SCR02_thread}".equals(
+        assertTrue(!customTp.getUserDefinedVariables().containsKey("SCR02_thread"),
+                "SCR02_thread UDV must not exist");
+        assertTrue("1".equals(
                 customTg.getPropertyAsString("ThreadGroup.num_threads")),
-                "Expected ${SCR02_thread}");
+                "Expected plain '1' threads");
         CSVDataSet customCsv = singleElement(customTree, CSVDataSet.class, "CSVDataSet");
         assertTrue("${dp_filepath}/data/user.csv".equals(customCsv.getPropertyAsString("filename")),
                 "Unexpected custom CSVDataSet filename: "
