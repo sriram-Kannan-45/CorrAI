@@ -94,13 +94,13 @@ def test_jmx_element_templates_valid_xml() -> None:
 
     tg = build_thread_group()
     assert tg.get("testname") == "SCR01"
-    assert tg.findtext("stringProp[@name='ThreadGroup.num_threads']") == "1"
-    assert tg.findtext("stringProp[@name='ThreadGroup.ramp_time']") == "1"
+    assert tg.findtext("stringProp[@name='ThreadGroup.num_threads']") == "${SCR01_thread}"
+    assert tg.findtext("stringProp[@name='ThreadGroup.ramp_time']") == "${dp_rampup}"
     assert (
         tg.findtext(
             "elementProp[@name='ThreadGroup.main_controller']/stringProp[@name='LoopController.loops']"
         )
-        == "1"
+        == "${SCR01_iteration}"
     )
 
     tc = build_transaction_controller("T01_Login", True)
@@ -216,14 +216,17 @@ def test_full_pipeline_acceptance_and_no_dynamic_literals(tmp_path: Path) -> Non
         for a in udv_args
     }
     assert udv_names == [
+        "SCR01_thread",
+        "SCR01_iteration",
+        "dp_rampup",
         "dp_protocol",
         "dp_host",
         "dp_port",
         "dp_filepath",
     ]
-    assert "SCR01_thread" not in udv_values
-    assert "SCR01_iteration" not in udv_values
-    assert "dp_rampup" not in udv_values
+    assert udv_values["SCR01_thread"] == "1"
+    assert udv_values["SCR01_iteration"] == "1"
+    assert udv_values["dp_rampup"] == "1"
     assert udv_values["dp_protocol"] == "http"
     assert udv_values["dp_host"] == "app.example.local"
     assert udv_values["dp_port"] == "8080"
@@ -350,6 +353,9 @@ def test_udv_parameterization_mode_populates_test_plan_variables(tmp_path: Path)
         for a in udv_args
     }
     assert names == [
+        "SCR01_thread",
+        "SCR01_iteration",
+        "dp_rampup",
         "dp_protocol",
         "dp_host",
         "dp_port",
@@ -357,9 +363,9 @@ def test_udv_parameterization_mode_populates_test_plan_variables(tmp_path: Path)
         "dp_username",
     ]
     assert values["dp_username"] == "alice"
-    assert "SCR01_thread" not in values
-    assert "SCR01_iteration" not in values
-    assert "dp_rampup" not in values
+    assert values["SCR01_thread"] == "1"
+    assert values["SCR01_iteration"] == "1"
+    assert values["dp_rampup"] == "1"
     assert "${dp_username}" in result.jmx_xml
 
 

@@ -121,6 +121,9 @@ def _build_shortest_unique_regex(
             rf'value=["\']([^"\']+)["\'][^>]*?name=["\']{escaped_name}["\']',
             rf'<{escaped_name}(?:\s[^>]*)?>([^<]+)</{escaped_name}>',
             rf'(?:\\?"|\'){escaped_name}(?:\\?"|\')\s*:\s*(?:\\?"|\')([^"\'\\]+)(?:\\?"|\')',
+            rf'(?:\\?"|\'){escaped_name}(?:\\?"|\')\s*:\s*(\d{{4,32}})\b',
+            rf'(?:\\?"|\')?{escaped_name}\s*:\s*([^\s\\"\'\r\n<]+)',
+            rf'(?:^|[;&,\s"\']){escaped_name}=([^;&,\s"\'\r\n<>]+)',
             rf'\b{escaped_name}\s*[:=]\s*["\']([^"\']+)["\']',
             rf'[?&]{escaped_name}=([^&"\'\s#\\<]+)',
         ):
@@ -166,6 +169,10 @@ def _build_shortest_unique_regex(
                 m_num = matches1.index(val1) + 1
                 if _regex_extract(text2, pattern, m_num) == val2:
                     return pattern, m_num
+
+    # Fallback: bare single-token response body (e.g. plain POST returning a raw ID/JWT)
+    if text1.strip() == val1 and text2.strip() == val2 and not any(ch.isspace() for ch in val1):
+        return r"^\s*(\S+)\s*$", 1
 
     return None
 
@@ -434,6 +441,11 @@ def _build_boundary_pair(
                 (f"\\'{input_name}\\':\\'", "\\'"),
                 (f'\\"{input_name}\\":\\"', '\\"'),
                 (f"'{input_name}':'", "'"),
+                (f"{input_name}: ", "\\n"),
+                (f"{input_name}: ", "\n"),
+                (f"{input_name}: ", "\r"),
+                (f"{input_name}: ", '"'),
+                (f"{input_name}=", ";"),
                 (f"{input_name}=", "&"),
                 (f"{input_name}=", '"'),
                 (f"{input_name}=", "'"),
@@ -674,6 +686,25 @@ def _replace_in_json_text(text: str, variants: list[str], replacement: str) -> s
                 decoded = token[1:-1] if len(token) >= 2 else token
             if isinstance(decoded, str) and decoded in target_set:
                 out_parts.append(f'"{replacement}"')
+            elif isinstance(decoded, str) and len(decoded) >= 8:
+                updated_str = decoded
+                if decoded.lstrip().startswith(("{", "[")):
+                    nested_updated = _replace_in_json_text(decoded, variants, replacement)
+                    if nested_updated != decoded:
+                        updated_str = nested_updated
+                for v in variants:
+                    if not v or len(v) < 4 or v not in updated_str:
+                        continue
+                    if (
+                        f"Bearer {v}" in updated_str
+                        or f"?{v}" in updated_str
+                        or f"={v}" in updated_str
+                    ):
+                        updated_str = updated_str.replace(v, replacement)
+                if updated_str != decoded:
+                    out_parts.append(json.dumps(updated_str))
+                else:
+                    out_parts.append(token)
             else:
                 out_parts.append(token)
         last = m.end()
@@ -1170,71 +1201,3 @@ def is_sensitive_field(field_name: str, patterns: list[str] | None = None) -> bo
     pats = patterns or list(_SENSITIVE_DEFAULT_TOKENS)
     lower = field_name.lower()
     return any(p.lower() in lower for p in pats)
-
-
-def sanitize_any_text(text: str, sensitive_values: list[str], mask_prefix: int = 3) -> str:
-    """Mask occurrences of known sensitive values inside a log or report snippet."""
-    out = text
-    for val in sensitive_values:
-        if val and val in out:
-            out = out.replace(val, mask_value(val, mask_enabled=True, prefix_chars=mask_prefix))
-    return out
-
-
-def validate_correlation_edit(
-    corr: Correlation,
-    run1_requests: list[Request],
-    run2_requests: list[Request],
-) -> Correlation:
-    """Re-validate a user-edited correlation expression against Run 1 and Run 2 sources."""
-    if corr.correlation_type != "correlation" or corr.source_request_index is None:
-        return corr
-    if corr.extractor_type is None:
-        return corr
-    idx = corr.source_request_index
-    if idx < 0 or idx >= len(run1_requests) or idx >= len(run2_requests):
-        return corr.model_copy(
-            update={"validated": False, "status": CorrelationStatus.NEEDS_REVIEW}
-        )
-
-    ok = validate_extractor(
-        extractor_type=corr.extractor_type,
-        expression=corr.expression,
-        match_number=corr.match_number,
-        scope_target=corr.scope_target,
-        source_req1=run1_requests[idx],
-        source_req2=run2_requests[idx],
-        expected_run1=corr.sample_run1,
-        expected_run2=corr.sample_run2,
-        css_attribute=corr.css_attribute,
-        left_boundary=corr.left_boundary,
-        right_boundary=corr.right_boundary,
-    )
-    mc1, mc2 = count_extractor_matches(
-        extractor_type=corr.extractor_type,
-        expression=corr.expression,
-        scope_target=corr.scope_target,
-        source_req1=run1_requests[idx],
-        source_req2=run2_requests[idx],
-        css_attribute=corr.css_attribute,
-        left_boundary=corr.left_boundary,
-        right_boundary=corr.right_boundary,
-    )
-    return corr.model_copy(
-        update={
-            "validated": ok,
-            "match_count_run1": mc1,
-            "match_count_run2": mc2,
-            "default_value": f"NOT_FOUND_{corr.var_name}",
-            "confidence": 0.95 if ok else 0.4,
-            "status": (
-                CorrelationStatus.APPROVED
-                if ok and corr.status != CorrelationStatus.REJECTED
-                else (
-                    CorrelationStatus.REJECTED
-                    if corr.status == CorrelationStatus.REJECTED
-                    else CorrelationStatus.NEEDS_REVIEW
-                )
-            ),
-        }
-    )

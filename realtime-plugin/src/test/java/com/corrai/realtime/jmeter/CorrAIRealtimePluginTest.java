@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import javax.swing.JMenuItem;
-import javax.swing.tree.TreeNode;
 import org.apache.jmeter.config.CSVDataSet;
 import org.apache.jmeter.config.ConfigTestElement;
 import org.apache.jmeter.control.LoopController;
@@ -558,7 +557,7 @@ public final class CorrAIRealtimePluginTest {
                             "username=alice&password=secret99&csrf=RT_CSRF_99&page=1&limit=10&code=100",
                             "Host: shop.example.local\nContent-Type: application/x-www-form-urlencoded\n",
                             "HTTP/1.1 200 OK\nContent-Type: application/json\n",
-                            "{\"ok\":true}");
+                            "{\"ok\":true,\"altCsrf\":\"RT_CSRF_99\"}");
             namedPairer.onSampleOccurred(namedModel, nR2);
             namedPairer.onSamplerNodeInserted(namedModel, nN2);
             fullMutator.applyAnalysis(
@@ -582,6 +581,34 @@ public final class CorrAIRealtimePluginTest {
             assertTrue("1".equals(getArgValue(nS2, "page")), "Expected simple '1' not correlated");
             assertTrue("10".equals(getArgValue(nS2, "limit")), "Expected simple '10' not correlated");
             assertTrue("100".equals(getArgValue(nS2, "code")), "Expected simple '100' not correlated");
+
+            // Also verify echoed-value deduplication & sampler thread/rampup/iteration scrub:
+            // nS2's response echoed RT_CSRF_99 under a different JSON key ("altCsrf"),
+            // and nS3 re-sends RT_CSRF_99 while also containing accidental ${dp_rampup}/${SCR01_thread} refs.
+            HTTPSamplerProxy nS3 =
+                    makeSampler("/api/profile-6", "GET", "shop.example.local", 443, "/api/profile?p=${dp_rampup}");
+            nS3.setProtocol("https");
+            nS3.getArguments().addArgument(new HTTPArgument("token", "RT_CSRF_99", true));
+            nS3.getArguments().addArgument(new HTTPArgument("step", "${SCR01_thread}", true));
+            JMeterTreeNode nN3 = namedModel.addComponent(nS3, tx2Node);
+            HTTPSampleResult nR3 =
+                    makeResult(
+                            "/api/profile-6",
+                            "GET",
+                            "https://shop.example.local/api/profile?token=RT_CSRF_99",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"ok\":true,\"altCsrf\":\"RT_CSRF_99\"}");
+            namedPairer.onSampleOccurred(namedModel, nR3);
+            namedPairer.onSamplerNodeInserted(namedModel, nN3);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
 
             // Recording stops -> finalizeSessionOnStop sweeps residual .png, configures ThreadGroup & UDVs
             int sweptOnStop =
@@ -607,47 +634,198 @@ public final class CorrAIRealtimePluginTest {
             assertTrue(
                     "SCR01_T02_R01".equals(nS2.getName()),
                     "Expected SCR01_T02_R01, got " + nS2.getName());
+            assertTrue(
+                    "SCR01_T02_R02".equals(nS3.getName()),
+                    "Expected SCR01_T02_R02, got " + nS3.getName());
 
-            // Assert ThreadGroup keeps plain numeric 1 settings (no *_thread / dp_rampup / *_iteration)
+            // Assert ThreadGroup variables are set ONLY ONCE inside ThreadGroup and scrubbed from all samplers!
             assertTrue(
-                    "1".equals(recTg.getPropertyAsString(ThreadGroup.NUM_THREADS)),
-                    "Expected plain '1' threads on ThreadGroup, got "
-                            + recTg.getPropertyAsString(ThreadGroup.NUM_THREADS));
+                    "${SCR01_thread}".equals(recTg.getPropertyAsString(ThreadGroup.NUM_THREADS)),
+                    "Expected ${SCR01_thread} on ThreadGroup");
             assertTrue(
-                    "1".equals(recTg.getPropertyAsString(ThreadGroup.RAMP_TIME)),
-                    "Expected plain '1' ramp-up on ThreadGroup, got "
-                            + recTg.getPropertyAsString(ThreadGroup.RAMP_TIME));
+                    "${dp_rampup}".equals(recTg.getPropertyAsString(ThreadGroup.RAMP_TIME)),
+                    "Expected ${dp_rampup} on ThreadGroup");
             assertTrue(
-                    "1"
+                    "${SCR01_iteration}"
                             .equals(
                                     ((LoopController) recTg.getSamplerController())
                                             .getPropertyAsString(LoopController.LOOPS)),
-                    "Expected plain '1' loop count on ThreadGroup LoopController");
-            assertTrue(!nS1.getPath().contains("SCR01_") && !nS2.getPath().contains("dp_rampup"),
-                    "ThreadGroup variables must never leak into sampler paths");
+                    "Expected ${SCR01_iteration} on ThreadGroup LoopController");
+            assertTrue(!nS1.getPath().contains("SCR01_")
+                            && !nS2.getPath().contains("dp_rampup")
+                            && !nS3.getPath().contains("dp_rampup")
+                            && "1".equals(getArgValue(nS3, "step")),
+                    "ThreadGroup variables must ONLY exist in ThreadGroup, never in any sampler");
 
-            // Assert TestPlan UDVs added cleanly AFTER Stop (without *_thread / *_iteration / dp_rampup)
+            // Assert TestPlan UDVs added cleanly AFTER Stop, plus stash/restore works on subsequent recordings
             assertTrue("".equals(nS1.getDomain()) && "".equals(nS2.getDomain()), "Expected sampler domain inherited from HTTP Request Defaults");
             Map<String, String> udvs = tp.getUserDefinedVariables();
-            assertTrue(!udvs.containsKey("SCR01_thread"), "SCR01_thread UDV must not exist");
-            assertTrue(!udvs.containsKey("SCR01_iteration"), "SCR01_iteration UDV must not exist");
-            assertTrue(!udvs.containsKey("dp_rampup"), "dp_rampup UDV must not exist");
+            assertTrue("1".equals(udvs.get("SCR01_thread")), "Expected SCR01_thread UDV");
+            assertTrue("1".equals(udvs.get("SCR01_iteration")), "Expected SCR01_iteration UDV");
+            assertTrue("1".equals(udvs.get("dp_rampup")), "Expected dp_rampup UDV");
             assertTrue("shop.example.local".equals(udvs.get("dp_host")), "Expected dp_host UDV");
             assertTrue("443".equals(udvs.get("dp_port")), "Expected dp_port UDV");
             assertTrue("https".equals(udvs.get("dp_protocol")), "Expected dp_protocol UDV");
 
-            // Verify stashing conflicting UDVs on a subsequent recording removes dp_* from TestPlan while recording
+            // Verify only ONE HtmlExtractor exists for RT_CSRF_99 even across multiple reuses (no duplicates!)
+            assertTrue(
+                    namedModel.getNodesOfType(HtmlExtractor.class).size() == 1,
+                    "Expected exactly 1 HtmlExtractor (no duplicate correlation for same value/var)");
+
+            // Verify stashing conflicting UDVs on a subsequent recording removes them from TestPlan while recording
             fullMutator.stashRecordingConflictingUdvs(namedModel, sessionState);
             assertTrue(
-                    !tp.getUserDefinedVariables().containsKey("dp_host")
-                            && !tp.getUserDefinedVariables().containsKey("dp_port"),
-                    "Expected conflicting dp_* UDVs stashed out of TestPlan during active recording");
+                    !tp.getUserDefinedVariables().containsKey("SCR01_thread")
+                            && !tp.getUserDefinedVariables().containsKey("dp_rampup")
+                            && !tp.getUserDefinedVariables().containsKey("dp_host"),
+                    "Expected conflicting UDVs stashed out of TestPlan during active recording");
             fullMutator.finalizeSessionOnStop(
                     namedModel, sessionState, fullCfg, namedPairer.getRecordedSamplerNodesSnapshot());
             assertTrue(
-                    "shop.example.local".equals(tp.getUserDefinedVariables().get("dp_host"))
-                            && "443".equals(tp.getUserDefinedVariables().get("dp_port")),
-                    "Expected stashed dp_* UDVs restored cleanly on stop");
+                    "1".equals(tp.getUserDefinedVariables().get("SCR01_thread"))
+                            && "1".equals(tp.getUserDefinedVariables().get("dp_rampup"))
+                            && "shop.example.local".equals(tp.getUserDefinedVariables().get("dp_host")),
+                    "Expected stashed UDVs restored cleanly on stop");
+
+            assertTrue("${dc_csrf_token}".equals(getArgValue(nS3, "token")), "Expected nS3 token to reuse ${dc_csrf_token}");
+            assertTrue(
+                    namedModel.getNodesOfType(org.apache.jmeter.extractor.json.jsonpath.JSONPostProcessor.class).isEmpty(),
+                    "Must NOT create a duplicate JSONPostProcessor for echoed altCsrf=RT_CSRF_99");
+
+            // 8d: POST JSON response -> POST raw JSON request body (even when SampleResult.getQueryString() is empty!)
+            HTTPSamplerProxy postInit =
+                    makeSampler("/api/init-7", "POST", "shop.example.local", 443, "/api/init");
+            postInit.setProtocol("https");
+            JMeterTreeNode postInitNode = namedModel.addComponent(postInit, tx2Node);
+            HTTPSampleResult postInitRes =
+                    makeResult(
+                            "/api/init-7",
+                            "POST",
+                            "https://shop.example.local/api/init",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"userId\":\"482910\",\"accountNo\":\"ACC-7721\"}");
+            namedPairer.onSampleOccurred(namedModel, postInitRes);
+            namedPairer.onSamplerNodeInserted(namedModel, postInitNode);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+
+            HTTPSamplerProxy postOrder =
+                    makeSampler("/api/checkout-8", "POST", "shop.example.local", 443, "/api/checkout");
+            postOrder.setProtocol("https");
+            postOrder.setPostBodyRaw(true);
+            postOrder.getArguments().addArgument(
+                    new HTTPArgument(
+                            "",
+                            "{\"userId\":\"482910\",\"accountNo\":\"ACC-7721\",\"username\":\"alice\"}",
+                            false));
+            JMeterTreeNode postOrderNode = namedModel.addComponent(postOrder, tx2Node);
+            // Simulate JMeter ProxyControl SampleResult leaving queryString empty "" on raw POST JSON
+            HTTPSampleResult postOrderRes =
+                    makeResult(
+                            "/api/checkout-8",
+                            "POST",
+                            "https://shop.example.local/api/checkout",
+                            "",
+                            "Host: shop.example.local\nContent-Type: application/json\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"done\":true}");
+            namedPairer.onSampleOccurred(namedModel, postOrderRes);
+            namedPairer.onSamplerNodeInserted(namedModel, postOrderNode);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+
+            String mutatedRawBody = postOrder.getArguments().getArgument(0).getValue();
+            assertTrue(
+                    mutatedRawBody.contains("${dc_user_id}")
+                            && mutatedRawBody.contains("${dc_account_no}")
+                            && mutatedRawBody.contains("${dp_username}")
+                            && !mutatedRawBody.contains("482910")
+                            && !mutatedRawBody.contains("ACC-7721"),
+                    "Expected POST JSON body correlated + parameterized, got: " + mutatedRawBody);
+            assertTrue(
+                    collectChildElements(postInitNode, JSONPostProcessor.class).size() == 2,
+                    "Expected 2 JSONPostProcessors under POST /api/init");
+
+            // 8e: JSON scalar string `"Auth_token: YWRtaW4xNzk3NDM0\n"` -> `"tokenp_=YWRtaW4xNzk3NDM0"` in POST JSON body
+            HTTPSamplerProxy dbLogin =
+                    makeSampler("/db/login-9", "POST", "shop.example.local", 443, "/db/login");
+            dbLogin.setProtocol("https");
+            JMeterTreeNode dbLoginNode = namedModel.addComponent(dbLogin, tx2Node);
+            HTTPSampleResult dbLoginRes =
+                    makeResult(
+                            "/db/login-9",
+                            "POST",
+                            "https://shop.example.local/db/login",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "\"Auth_token: YWRtaW4xNzk3NDM0\\n\"");
+            namedPairer.onSampleOccurred(namedModel, dbLoginRes);
+            namedPairer.onSamplerNodeInserted(namedModel, dbLoginNode);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+
+            HTTPSamplerProxy dbViewCart =
+                    makeSampler("/db/viewcart-10", "POST", "shop.example.local", 443, "/db/viewcart");
+            dbViewCart.setProtocol("https");
+            dbViewCart.setPostBodyRaw(true);
+            dbViewCart.getArguments().addArgument(
+                    new HTTPArgument(
+                            "",
+                            "{\"cookie\":\"tokenp_=YWRtaW4xNzk3NDM0\",\"flag\":true}",
+                            false));
+            JMeterTreeNode dbViewCartNode = namedModel.addComponent(dbViewCart, tx2Node);
+            HTTPSampleResult dbViewCartRes =
+                    makeResult(
+                            "/db/viewcart-10",
+                            "POST",
+                            "https://shop.example.local/db/viewcart",
+                            "",
+                            "Host: shop.example.local\nContent-Type: application/json\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"Items\":[]}");
+            namedPairer.onSampleOccurred(namedModel, dbViewCartRes);
+            namedPairer.onSamplerNodeInserted(namedModel, dbViewCartNode);
+            fullMutator.applyAnalysis(
+                    namedModel,
+                    latest[0],
+                    namedPairer.getPairedNodesSnapshot(),
+                    namedHistory,
+                    sessionState,
+                    fullCfg);
+
+            String mutatedDbCart = dbViewCart.getArguments().getArgument(0).getValue();
+            assertTrue(
+                    mutatedDbCart.contains("\"cookie\":\"tokenp_=${dc_auth_token}\"")
+                            && !mutatedDbCart.contains("YWRtaW4xNzk3NDM0"),
+                    "Expected tokenp_=YWRtaW4xNzk3NDM0 correlated in JSON body, got: " + mutatedDbCart);
+            assertTrue(
+                    !collectChildElements(
+                                    dbLoginNode,
+                                    org.apache.jmeter.extractor.BoundaryExtractor.class)
+                            .isEmpty()
+                            || !collectChildElements(
+                                    dbLoginNode,
+                                    org.apache.jmeter.extractor.RegexExtractor.class)
+                            .isEmpty(),
+                    "Expected extractor added under /db/login for dc_auth_token");
 
             assertTrue(!namedModel.getNodesOfType(ConfigTestElement.class).isEmpty(), "Expected HTTP Request Defaults");
             assertTrue("${dp_username}".equals(getArgValue(nS2, "username")), "Expected dp_username parameter");
@@ -683,6 +861,182 @@ public final class CorrAIRealtimePluginTest {
             System.out.println("[PASS] Live SCR01 / SCR01_T01 / SCR01_T01_R01 naming + deferred UDVs + asset filtering + CSVDataSet verified.");
         } finally {
             namedClient.shutdown();
+        }
+
+        // 9. Cross-request parameterization (non-response values passed from request to request)
+        //    vs response-sourced dynamic correlation + separate identification in CSVDataSet & JMX
+        JMeterTreeModel crossModel = new JMeterTreeModel();
+        JMeterTreeNode crossPlan = crossModel.getNodesOfType(TestPlan.class).get(0);
+        ThreadGroup crossTg = new ThreadGroup();
+        crossTg.setName("Thread Group");
+        crossTg.setNumThreads(1);
+        crossTg.setRampUp(1);
+        LoopController crossLoop = new LoopController();
+        crossLoop.setLoops(1);
+        crossTg.setSamplerController(crossLoop);
+        crossTg.setProperty(TestElement.GUI_CLASS, "org.apache.jmeter.threads.gui.ThreadGroupGui");
+        crossTg.setProperty(TestElement.TEST_CLASS, ThreadGroup.class.getName());
+        JMeterTreeNode crossTgNode = crossModel.addComponent(crossTg, crossPlan);
+
+        TransactionController crossTx = new TransactionController();
+        crossTx.setName("Checkout");
+        crossTx.setProperty(
+                TestElement.GUI_CLASS, "org.apache.jmeter.control.gui.TransactionControllerGui");
+        crossTx.setProperty(TestElement.TEST_CLASS, TransactionController.class.getName());
+        JMeterTreeNode crossTxNode = crossModel.addComponent(crossTx, crossTgNode);
+
+        LiveEngineClient crossClient = new LiveEngineClient(line -> {});
+        try {
+            RealtimeFilterConfig crossCfg = new RealtimeFilterConfig();
+            crossCfg.autoNaming = true;
+            crossCfg.autoParameterize = true;
+            crossCfg.paramMode = "csv";
+            crossCfg.csvFilename = "data/users.csv";
+            crossClient.start(exePath, null, crossCfg);
+
+            LiveTreeMutator crossMutator = new LiveTreeMutator();
+            LiveSessionState crossState = new LiveSessionState();
+            File crossBase = new File(outDir, "cross-param-script");
+            crossBase.mkdirs();
+            crossState.csvBaseDirOverride = crossBase;
+            List<MutationRecord> crossHistory = new ArrayList<>();
+            final SampleAnalysisResponse[] crossResp = new SampleAnalysisResponse[1];
+            SampleTreeCoordinator crossPairer =
+                    new SampleTreeCoordinator(
+                            (payload, node) -> {
+                                try {
+                                    crossResp[0] = crossClient.processSample(payload);
+                                } catch (Exception ex) {
+                                    throw new RuntimeException(ex);
+                                }
+                            });
+
+            // Step 9a: GET /catalog returns sessionId
+            HTTPSamplerProxy cS1 =
+                    makeSampler("/catalog-1", "GET", "shop.example.local", 443, "/catalog");
+            cS1.setProtocol("https");
+            JMeterTreeNode cN1 = crossModel.addComponent(cS1, crossTxNode);
+            HTTPSampleResult cR1 =
+                    makeResult(
+                            "/catalog-1",
+                            "GET",
+                            "https://shop.example.local/catalog",
+                            "",
+                            "Host: shop.example.local\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"sessionId\":\"LIVE_SESS_7711\"}");
+            crossPairer.onSampleOccurred(crossModel, cR1);
+            crossPairer.onSamplerNodeInserted(crossModel, cN1);
+            crossMutator.applyAnalysis(
+                    crossModel,
+                    crossResp[0],
+                    crossPairer.getPairedNodesSnapshot(),
+                    crossHistory,
+                    crossState,
+                    crossCfg);
+
+            // Step 9b: POST /cart sends LIVE_SESS_7711 + non-response couponCode & branchCode
+            HTTPSamplerProxy cS2 =
+                    makeSampler("/cart-2", "POST", "shop.example.local", 443, "/cart");
+            cS2.setProtocol("https");
+            cS2.setPostBodyRaw(true);
+            cS2.getArguments()
+                    .addArgument(
+                            new HTTPArgument(
+                                    "",
+                                    "{\"sessionId\":\"LIVE_SESS_7711\",\"couponCode\":\"SAVE2026\",\"branchCode\":\"NYC-404\"}",
+                                    false));
+            JMeterTreeNode cN2 = crossModel.addComponent(cS2, crossTxNode);
+            HTTPSampleResult cR2 =
+                    makeResult(
+                            "/cart-2",
+                            "POST",
+                            "https://shop.example.local/cart",
+                            "",
+                            "Host: shop.example.local\nContent-Type: application/json\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"altSession\":\"LIVE_SESS_7711\",\"ok\":true}");
+            crossPairer.onSampleOccurred(crossModel, cR2);
+            crossPairer.onSamplerNodeInserted(crossModel, cN2);
+            crossMutator.applyAnalysis(
+                    crossModel,
+                    crossResp[0],
+                    crossPairer.getPairedNodesSnapshot(),
+                    crossHistory,
+                    crossState,
+                    crossCfg);
+
+            // Step 9c: POST /checkout reuses LIVE_SESS_7711 + passes SAVE2026 & NYC-404 from /cart
+            HTTPSamplerProxy cS3 =
+                    makeSampler("/checkout-3", "POST", "shop.example.local", 443, "/checkout");
+            cS3.setProtocol("https");
+            cS3.setPostBodyRaw(true);
+            cS3.getArguments()
+                    .addArgument(
+                            new HTTPArgument(
+                                    "",
+                                    "{\"session\":\"LIVE_SESS_7711\",\"coupon\":\"SAVE2026\",\"branch\":\"NYC-404\"}",
+                                    false));
+            JMeterTreeNode cN3 = crossModel.addComponent(cS3, crossTxNode);
+            HTTPSampleResult cR3 =
+                    makeResult(
+                            "/checkout-3",
+                            "POST",
+                            "https://shop.example.local/checkout",
+                            "",
+                            "Host: shop.example.local\nContent-Type: application/json\n",
+                            "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                            "{\"done\":true}");
+            crossPairer.onSampleOccurred(crossModel, cR3);
+            crossPairer.onSamplerNodeInserted(crossModel, cN3);
+            crossMutator.applyAnalysis(
+                    crossModel,
+                    crossResp[0],
+                    crossPairer.getPairedNodesSnapshot(),
+                    crossHistory,
+                    crossState,
+                    crossCfg);
+
+            assertTrue(
+                    collectChildElements(cN1, JSONPostProcessor.class).size() == 1,
+                    "Expected 1 JSONPostProcessor under /catalog (no duplicate extractor)");
+            String cartBody = cS2.getArguments().getArgument(0).getValue();
+            String checkoutBody = cS3.getArguments().getArgument(0).getValue();
+            assertTrue(
+                    cartBody.contains("${dc_session_id}")
+                            && cartBody.contains("${dp_coupon_code}")
+                            && cartBody.contains("${dp_branch_code}")
+                            && !cartBody.contains("SAVE2026")
+                            && !cartBody.contains("NYC-404"),
+                    "Expected /cart retroactively parameterized & correlated, got: " + cartBody);
+            assertTrue(
+                    checkoutBody.contains("${dc_session_id}")
+                            && checkoutBody.contains("${dp_coupon_code}")
+                            && checkoutBody.contains("${dp_branch_code}")
+                            && !checkoutBody.contains("SAVE2026")
+                            && !checkoutBody.contains("NYC-404"),
+                    "Expected /checkout parameterized & correlated, got: " + checkoutBody);
+
+            CSVDataSet crossCsv =
+                    (CSVDataSet) crossModel.getNodesOfType(CSVDataSet.class).get(0).getUserObject();
+            assertTrue(
+                    "dp_coupon_code,dp_branch_code"
+                            .equals(crossCsv.getPropertyAsString("variableNames")),
+                    "Expected dp_coupon_code,dp_branch_code in CSVDataSet, got: "
+                            + crossCsv.getPropertyAsString("variableNames"));
+
+            String dynCorrId = "rt_corr_0";
+            for (LiveModels.ReplacementSpec rep : crossResp[0].replacements) {
+                if (!rep.isParameter && !rep.isClientFunction) {
+                    dynCorrId = rep.correlationId;
+                    break;
+                }
+            }
+            crossClient.revertCorrelation(dynCorrId);
+            crossClient.stopSession();
+            System.out.println("[PASS] Cross-request parameterization vs response-sourced dynamic correlation verified.");
+        } finally {
+            crossClient.shutdown();
         }
     }
 
@@ -737,9 +1091,9 @@ public final class CorrAIRealtimePluginTest {
     @SuppressWarnings("unchecked")
     private static <T> List<T> collectChildElements(JMeterTreeNode parent, Class<T> type) {
         List<T> found = new ArrayList<>();
-        Enumeration<TreeNode> children = parent.children();
+        Enumeration<?> children = parent.children();
         while (children.hasMoreElements()) {
-            TreeNode child = children.nextElement();
+            Object child = children.nextElement();
             if (child instanceof JMeterTreeNode) {
                 Object userObj = ((JMeterTreeNode) child).getUserObject();
                 if (type.isInstance(userObj)) {
@@ -762,7 +1116,7 @@ public final class CorrAIRealtimePluginTest {
     private static ListedHashTree unwrapTreeModel(JMeterTreeModel model) {
         ListedHashTree rootTree = new ListedHashTree();
         JMeterTreeNode root = (JMeterTreeNode) model.getRoot();
-        Enumeration<TreeNode> topChildren = root.children();
+        Enumeration<?> topChildren = root.children();
         while (topChildren.hasMoreElements()) {
             JMeterTreeNode child = (JMeterTreeNode) topChildren.nextElement();
             copySubtree(child, rootTree);
@@ -773,7 +1127,7 @@ public final class CorrAIRealtimePluginTest {
     private static void copySubtree(JMeterTreeNode node, HashTree targetTree) {
         TestElement el = node.getTestElement();
         HashTree subTree = targetTree.add(el);
-        Enumeration<TreeNode> children = node.children();
+        Enumeration<?> children = node.children();
         while (children.hasMoreElements()) {
             JMeterTreeNode child = (JMeterTreeNode) children.nextElement();
             copySubtree(child, subTree);

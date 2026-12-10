@@ -298,7 +298,7 @@ public final class LiveModels {
         public String excludeHosts = "";
         public boolean detectClientFunctions = true;
         public boolean preferCssAndBoundary = true;
-        public boolean correlateCookies = false;
+        public boolean correlateCookies = true;
         public boolean autoParameterize = true;
         public String paramMode = "csv";
         public String csvFilename = "data/users.csv";
@@ -315,7 +315,7 @@ public final class LiveModels {
             cfg.excludeHosts = PREFS.get("rt.excludeHosts", "");
             cfg.detectClientFunctions = PREFS.getBoolean("rt.detectClientFunctions", true);
             cfg.preferCssAndBoundary = PREFS.getBoolean("rt.preferCssAndBoundary", true);
-            cfg.correlateCookies = PREFS.getBoolean("rt.correlateCookies", false);
+            cfg.correlateCookies = PREFS.getBoolean("rt.v2.correlateCookies", true);
             cfg.autoParameterize = PREFS.getBoolean("rt.autoParameterize", true);
             cfg.paramMode = PREFS.get("rt.paramMode", "csv");
             cfg.csvFilename = PREFS.get("rt.csvFilename", "data/users.csv");
@@ -333,7 +333,7 @@ public final class LiveModels {
             PREFS.put("rt.excludeHosts", safe(excludeHosts));
             PREFS.putBoolean("rt.detectClientFunctions", detectClientFunctions);
             PREFS.putBoolean("rt.preferCssAndBoundary", preferCssAndBoundary);
-            PREFS.putBoolean("rt.correlateCookies", correlateCookies);
+            PREFS.putBoolean("rt.v2.correlateCookies", correlateCookies);
             PREFS.putBoolean("rt.autoParameterize", autoParameterize);
             PREFS.put("rt.paramMode", safe(paramMode).isEmpty() ? "csv" : safe(paramMode));
             PREFS.put("rt.csvFilename", safe(csvFilename).isEmpty() ? "data/users.csv" : safe(csvFilename));

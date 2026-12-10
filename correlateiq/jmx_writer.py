@@ -91,11 +91,13 @@ def build_test_plan(
     name: str = "CorrelateIQ Test Plan",
     udv_parameters: list[Parameter] | None = None,
     *,
+    thread_var_name: str = "SCR01_thread",
+    loop_var_name: str = "SCR01_iteration",
     default_protocol: str | None = None,
     default_host: str | None = None,
     default_port: int | None = None,
 ) -> etree._Element:
-    """Template: JMeter `<TestPlan>` with endpoint/file-path UDVs and optional user parameters."""
+    """Template: JMeter `<TestPlan>` with default ThreadGroup/Host UDVs and optional params."""
     tp = etree.Element(
         "TestPlan",
         guiclass="TestPlanGui",
@@ -119,8 +121,12 @@ def build_test_plan(
     )
     coll = etree.SubElement(udv, "collectionProp", name="Arguments.arguments")
 
-    # Default endpoint and file path variables (leave ThreadGroup counts numeric)
-    default_vars: list[tuple[str, str]] = []
+    # Default Thread Group, endpoint, and file path vars (thread/ramp/loop used ONLY on ThreadGroup)
+    default_vars: list[tuple[str, str]] = [
+        (thread_var_name, "1"),
+        (loop_var_name, "1"),
+        ("dp_rampup", "1"),
+    ]
     eff_proto = (default_protocol or ("https" if default_host else "")).strip().lower()
     if eff_proto:
         default_vars.append(("dp_protocol", eff_proto))
@@ -270,12 +276,12 @@ def build_csv_data_set(
 
 
 def build_thread_group(
-    threads: int | str = 1,
-    loops: int | str = 1,
-    ramp_time: int | str = 1,
+    threads: int | str = "${SCR01_thread}",
+    loops: int | str = "${SCR01_iteration}",
+    ramp_time: int | str = "${dp_rampup}",
     name: str = "SCR01",
 ) -> etree._Element:
-    """Template: `<ThreadGroup>` with clean numeric threads, loops, and ramp-up."""
+    """Template: `<ThreadGroup>` with ThreadGroup-only threads, loops, and ramp-up vars."""
     tg = etree.Element(
         "ThreadGroup",
         guiclass="ThreadGroupGui",
@@ -717,9 +723,14 @@ def generate_jmx(
     use_udv = param_mode == "udv"
     use_csv = not use_udv
     tg_name = cfg.naming.thread_group_name
+    tg_prefix = _thread_group_var_prefix(tg_name)
+    thread_var = f"{tg_prefix}_thread"
+    loop_var = f"{tg_prefix}_iteration"
 
     test_plan = build_test_plan(
         udv_parameters=parameters if (parameters and use_udv) else None,
+        thread_var_name=thread_var,
+        loop_var_name=loop_var,
         default_protocol=default_protocol,
         default_host=default_host,
         default_port=default_port,
@@ -748,9 +759,9 @@ def generate_jmx(
         _append_with_tree(plan_tree, build_csv_data_set(parameters, cfg, active_namer))
 
     tg = build_thread_group(
-        threads=cfg.jmx.default_threads,
-        loops=cfg.jmx.default_loops,
-        ramp_time=1,
+        threads=f"${{{thread_var}}}",
+        loops=f"${{{loop_var}}}",
+        ramp_time="${dp_rampup}",
         name=tg_name,
     )
     tg_tree = _append_with_tree(plan_tree, tg)

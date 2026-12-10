@@ -139,6 +139,13 @@ public final class LiveEngineClient implements Closeable {
         return exchange(msg, WorkerResponse.class);
     }
 
+    public WorkerResponse revertCorrelation(String correlationId) throws IOException {
+        Map<String, Object> msg = new LinkedHashMap<>();
+        msg.put("type", "revert_correlation");
+        msg.put("correlation_id", correlationId == null ? "" : correlationId);
+        return exchange(msg, WorkerResponse.class);
+    }
+
     public WorkerResponse stopSession() throws IOException {
         synchronized (ioLock) {
             if (process == null || !process.isAlive()) {
@@ -256,6 +263,11 @@ public final class LiveEngineClient implements Closeable {
             return mapper.readTree(line);
         } catch (TimeoutException te) {
             future.cancel(true);
+            sessionActive = false;
+            Process timedOutProc = this.process;
+            if (timedOutProc != null && timedOutProc.isAlive()) {
+                timedOutProc.destroyForcibly();
+            }
             throw new IOException(
                     "Timed out waiting for live-worker response (" + timeoutSeconds + "s).");
         } catch (InterruptedException ie) {

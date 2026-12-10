@@ -119,8 +119,6 @@ _USER_INPUT_FIELD_NAMES = frozenset(
     {
         "username",
         "user",
-        "userid",
-        "user_id",
         "user_name",
         "login",
         "email",
@@ -258,9 +256,53 @@ def is_dynamic_field_name(field_name: str, patterns: list[str] | None = None) ->
         return True
     norm = re.sub(r"[^a-z0-9]+", "_", lower).strip("_")
     parts = [p for p in norm.split("_") if p]
-    if parts and parts[-1] in {"id", "code", "key", "token", "hash", "sig", "nonce", "ver"}:
+    if parts and parts[-1] in {
+        "id",
+        "code",
+        "key",
+        "token",
+        "hash",
+        "sig",
+        "nonce",
+        "ver",
+        "no",
+        "num",
+        "number",
+        "ref",
+        "reference",
+        "uid",
+        "sid",
+        "cid",
+        "oid",
+        "pid",
+        "tid",
+        "aid",
+        "eid",
+        "gid",
+        "mid",
+        "rid",
+        "uuid",
+        "guid",
+        "handle",
+        "cursor",
+        "state",
+        "secret",
+        "otp",
+        "ticket",
+        "slug",
+        "checksum",
+        "digest",
+        "session",
+        "salt",
+        "auth",
+    }:
         return True
-    return bool(re.search(r"[a-z0-9](?:Id|Key|Token|Hash|Sig|Nonce|Code)$", field_name))
+    return bool(
+        re.search(
+            r"[a-z0-9](?:Id|Key|Token|Hash|Sig|Nonce|Code|No|Num|Number|Ref|Reference|Uid|Sid|Cid|Uuid|Guid|Handle|Cursor|State|Ticket|Session|Secret)$",
+            field_name,
+        )
+    )
 
 
 def has_dynamic_value_shape(
@@ -286,12 +328,10 @@ def has_dynamic_value_shape(
             return True
         if len(val) >= 5:
             return True
-        return len(val) >= 3 and is_dynamic_field_name(field_name)
-    return (
-        len(val) >= 8
-        and not val.islower()
-        and not val.isupper()
-        and _shannon_entropy(val) >= 3.25
+        return len(val) >= 4 and is_dynamic_field_name(field_name)
+    return len(val) >= 8 and _shannon_entropy(val) >= 3.25 and (
+        (not val.islower() and not val.isupper())
+        or (val.isalnum() and len(val) >= 12)
     )
 
 

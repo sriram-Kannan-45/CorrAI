@@ -16,10 +16,7 @@ from correlateiq.diff import (
     diff_aligned_pairs,
     is_likely_user_input_field,
 )
-from correlateiq.extractors import (
-    apply_approved_correlations,
-    build_and_validate_correlations,
-)
+from correlateiq.extractors import build_and_validate_correlations
 from correlateiq.filters import filter_requests
 from correlateiq.grouping import group_transactions, group_transactions_from_jmx
 from correlateiq.ingest import check_readiness, parse_jtl
@@ -477,108 +474,6 @@ def run_pipeline(
             "run2_source": str(run2_path),
             **recorded_jmx_meta,
         },
-    )
-
-
-def regenerate_artifacts(
-    result: PipelineResult,
-    config: CorrelateConfig | None = None,
-    namer: Namer | None = None,
-) -> PipelineResult:
-    """Regenerate final.jmx, users.csv, and reports using current approved correlations/transactions."""  # noqa: E501
-    cfg = config or CorrelateConfig.load()
-    active_namer = namer or RuleBasedNamer(cfg.naming)
-
-    correlated_r1 = apply_approved_correlations(result.correlations, result.run1_kept)
-    raw_inputs = [UserInputRow.model_validate(u) for u in result.metadata.get("user_inputs", [])]
-
-    # Sync promoted/removed user_inputs against diffs so deletions revert cleanly
-    input_pairs = {(u.run1_value, u.run2_value): u for u in raw_inputs}
-    updated_diffs = []
-    for d in result.diffs:
-        matched_u = input_pairs.get((d.run1_value, d.run2_value))
-        if matched_u is not None and d.classification == DiffClassification.UNKNOWN:
-            updated_diffs.append(
-                d.model_copy(
-                    update={
-                        "field_name": matched_u.field,
-                        "classification": DiffClassification.USER_INPUT,
-                        "ignored": False,
-                        "reason": f"User input parameter '{matched_u.field}'.",
-                    }
-                )
-            )
-        elif matched_u is None and d.classification == DiffClassification.USER_INPUT:
-            updated_diffs.append(
-                d.model_copy(
-                    update={
-                        "classification": DiffClassification.UNKNOWN,
-                        "reason": "Parameter removed; value differs between runs.",
-                    }
-                )
-            )
-        else:
-            updated_diffs.append(d)
-
-    filtered_corrs = [
-        c
-        for c in result.correlations
-        if not (
-            c.correlation_type == "unknown"
-            and (c.sample_run1, c.sample_run2) in input_pairs
-        )
-    ]
-
-    parameters, final_r1, users_csv = parameterize_requests(
-        correlated_r1, updated_diffs, raw_inputs
-    )
-
-    transactions = result.transactions
-    if not transactions:
-        transactions = group_transactions(
-            final_r1,
-            correlations=filtered_corrs,
-            config=cfg.grouping,
-            namer=active_namer,
-            tx_name_overrides=cfg.transaction_names,
-        )
-
-    jmx_xml = generate_jmx(
-        requests=final_r1,
-        transactions=transactions,
-        correlations=filtered_corrs,
-        parameters=parameters,
-        common_headers=result.common_headers,
-        default_protocol=result.default_protocol,
-        default_host=result.default_host,
-        default_port=result.default_port,
-        config=cfg,
-        namer=active_namer,
-    )
-    report_csv = generate_report_csv(filtered_corrs, parameters, cfg)
-    report_html = generate_report_html(
-        correlations=filtered_corrs,
-        parameters=parameters,
-        filtered_run1=result.filtered_run1,
-        alignment=result.alignment,
-        config=cfg,
-    )
-
-    return result.model_copy(
-        update={
-            "diffs": updated_diffs,
-            "correlations": filtered_corrs,
-            "parameters": parameters,
-            "transactions": transactions,
-            "jmx_xml": jmx_xml,
-            "users_csv": users_csv,
-            "report_csv": report_csv,
-            "report_html": report_html,
-            "metadata": {
-                **result.metadata,
-                "parameterized_requests": [r.model_dump() for r in final_r1],
-            },
-        }
     )
 
 

@@ -2,6 +2,8 @@ package com.corrai.realtime.jmeter;
 
 import com.corrai.realtime.jmeter.LiveModels.LiveSamplePayload;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -17,9 +19,13 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import javax.swing.tree.TreeNode;
+import org.apache.jmeter.config.Argument;
+import org.apache.jmeter.config.Arguments;
 import org.apache.jmeter.gui.tree.JMeterTreeModel;
 import org.apache.jmeter.gui.tree.JMeterTreeNode;
 import org.apache.jmeter.protocol.http.control.CookieManager;
+import org.apache.jmeter.protocol.http.control.Header;
+import org.apache.jmeter.protocol.http.control.HeaderManager;
 import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult;
 import org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase;
 import org.apache.jmeter.samplers.SampleResult;
@@ -30,7 +36,7 @@ import org.apache.jmeter.samplers.SampleResult;
  */
 public final class SampleTreeCoordinator {
 
-    private static final long UNPAIRED_FLUSH_DELAY_MS = 450L;
+    private static final long UNPAIRED_FLUSH_DELAY_MS = 2500L;
 
     private static final class PendingSample {
         final LiveSamplePayload payload;
@@ -68,6 +74,7 @@ public final class SampleTreeCoordinator {
     private final List<JMeterTreeNode> recordedSamplerNodes = new ArrayList<>();
     private final Set<JMeterTreeNode> recordedSamplerNodeSet =
             Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<String, String> lastRedirectParentByThread = new LinkedHashMap<>();
     private final BiConsumer<LiveSamplePayload, JMeterTreeNode> pairedConsumer;
     private final ScheduledExecutorService flushTimer =
             Executors.newSingleThreadScheduledExecutor(
@@ -89,8 +96,13 @@ public final class SampleTreeCoordinator {
             pairedNodes.clear();
             recordedSamplerNodes.clear();
             recordedSamplerNodeSet.clear();
+            lastRedirectParentByThread.clear();
             seqCounter = 0;
         }
+    }
+
+    public void shutdown() {
+        flushTimer.shutdownNow();
     }
 
     public Map<String, JMeterTreeNode> getPairedNodesSnapshot() {
@@ -142,6 +154,7 @@ public final class SampleTreeCoordinator {
 
         if (matchedNode != null) {
             enrichFromSamplerNode(treeModel, matchedNode, payload);
+            linkRedirectParentIfNeeded(payload);
             dispatchPaired(payload, matchedNode);
         }
     }
@@ -174,8 +187,41 @@ public final class SampleTreeCoordinator {
 
         if (matchedSample != null) {
             enrichFromSamplerNode(treeModel, node, matchedSample.payload);
+            linkRedirectParentIfNeeded(matchedSample.payload);
             dispatchPaired(matchedSample.payload, node);
         }
+    }
+
+    private void linkRedirectParentIfNeeded(LiveSamplePayload payload) {
+        if (payload == null) {
+            return;
+        }
+        String threadKey = payload.threadName == null ? "" : payload.threadName;
+        synchronized (lock) {
+            if (payload.disabledRedirectHop) {
+                if (payload.parentSampleId == null || payload.parentSampleId.isEmpty()) {
+                    payload.parentSampleId = lastRedirectParentByThread.get(threadKey);
+                }
+                return;
+            }
+            if (isRedirectCode(payload.rc)) {
+                lastRedirectParentByThread.put(threadKey, payload.sampleId);
+            } else {
+                lastRedirectParentByThread.remove(threadKey);
+            }
+        }
+    }
+
+    private static boolean isRedirectCode(String rc) {
+        if (rc == null) {
+            return false;
+        }
+        String c = rc.trim();
+        return "301".equals(c)
+                || "302".equals(c)
+                || "303".equals(c)
+                || "307".equals(c)
+                || "308".equals(c);
     }
 
     private void flushIfStillPending(JMeterTreeModel treeModel, PendingSample pending) {
@@ -258,6 +304,93 @@ public final class SampleTreeCoordinator {
         payload.disabledRedirectHop =
                 !sampler.isEnabled() && comment.contains("Detected a redirect");
         payload.hasCookieManager = treeHasCookieManager(treeModel, node);
+
+        String samplerMethod = sampler.getMethod() == null ? "" : sampler.getMethod().trim();
+        if ((payload.method == null || payload.method.isEmpty()) && !samplerMethod.isEmpty()) {
+            payload.method = samplerMethod;
+        }
+
+        // Preserve request body from HTTPSamplerBase when JMeter HTTPSampleResult.getQueryString() omits POST/raw payload
+        Arguments args = sampler.getArguments();
+        if (args != null && args.getArgumentCount() > 0) {
+            boolean rawBody = sampler.getPostBodyRaw();
+            String firstArgName = args.getArgument(0) != null && args.getArgument(0).getName() != null
+                    ? args.getArgument(0).getName().trim()
+                    : "";
+            boolean treatAsRawBody = rawBody || (args.getArgumentCount() == 1 && firstArgName.isEmpty());
+            StringBuilder bodyBuf = new StringBuilder();
+            for (int i = 0; i < args.getArgumentCount(); i++) {
+                Argument arg = args.getArgument(i);
+                if (arg == null) {
+                    continue;
+                }
+                String aVal = arg.getValue() == null ? "" : arg.getValue();
+                if (treatAsRawBody) {
+                    bodyBuf.append(aVal);
+                } else {
+                    String aName = arg.getName() == null ? "" : arg.getName();
+                    if (bodyBuf.length() > 0) {
+                        bodyBuf.append('&');
+                    }
+                    try {
+                        bodyBuf.append(URLEncoder.encode(aName, StandardCharsets.UTF_8.name()))
+                                .append('=')
+                                .append(URLEncoder.encode(aVal, StandardCharsets.UTF_8.name()));
+                    } catch (Exception ignored) {
+                        bodyBuf.append(aName).append('=').append(aVal);
+                    }
+                }
+            }
+            String extracted = bodyBuf.toString();
+            String curQs = payload.queryString == null ? "" : payload.queryString.trim();
+            boolean isWriteMethod =
+                    "POST".equalsIgnoreCase(samplerMethod)
+                            || "PUT".equalsIgnoreCase(samplerMethod)
+                            || "PATCH".equalsIgnoreCase(samplerMethod)
+                            || "DELETE".equalsIgnoreCase(samplerMethod);
+            if (!extracted.isEmpty()) {
+                if (curQs.isEmpty()) {
+                    payload.queryString = extracted;
+                } else if (treatAsRawBody && isWriteMethod && !curQs.equals(extracted.trim())) {
+                    if (payload.url != null && !payload.url.contains("?")) {
+                        payload.url = payload.url + "?" + curQs;
+                    }
+                    payload.queryString = extracted;
+                }
+            }
+        }
+
+        // Ensure Content-Type / custom headers from sampler HeaderManager are visible to Python
+        StringBuilder extraHeaders = new StringBuilder();
+        String curReqHeaders = payload.requestHeaderRaw == null ? "" : payload.requestHeaderRaw;
+        Enumeration<?> children = node.children();
+        while (children.hasMoreElements()) {
+            Object child = children.nextElement();
+            if (child instanceof JMeterTreeNode
+                    && ((JMeterTreeNode) child).getUserObject() instanceof HeaderManager) {
+                HeaderManager hm = (HeaderManager) ((JMeterTreeNode) child).getUserObject();
+                for (int i = 0; i < hm.size(); i++) {
+                    Header h = hm.get(i);
+                    if (h == null || h.getName() == null || h.getValue() == null) {
+                        continue;
+                    }
+                    String hn = h.getName().trim();
+                    if (!hn.isEmpty()
+                            && !curReqHeaders.toLowerCase(java.util.Locale.ROOT)
+                                    .contains(hn.toLowerCase(java.util.Locale.ROOT) + ":")) {
+                        extraHeaders.append(hn).append(": ").append(h.getValue()).append('\n');
+                    }
+                }
+            }
+        }
+        if (extraHeaders.length() > 0) {
+            payload.requestHeaderRaw =
+                    curReqHeaders.isEmpty()
+                            ? extraHeaders.toString()
+                            : (curReqHeaders.endsWith("\n")
+                                    ? curReqHeaders + extraHeaders
+                                    : curReqHeaders + "\n" + extraHeaders);
+        }
     }
 
     private static boolean treeHasCookieManager(
@@ -283,9 +416,9 @@ public final class SampleTreeCoordinator {
     }
 
     private static boolean hasDirectCookieManagerChild(JMeterTreeNode parent) {
-        Enumeration<TreeNode> children = parent.children();
+        Enumeration<?> children = parent.children();
         while (children.hasMoreElements()) {
-            TreeNode c = children.nextElement();
+            Object c = children.nextElement();
             if (c instanceof JMeterTreeNode
                     && ((JMeterTreeNode) c).getUserObject() instanceof CookieManager) {
                 return true;
@@ -365,6 +498,9 @@ public final class SampleTreeCoordinator {
         int semiIdx = path.indexOf(';');
         if (semiIdx >= 0) {
             path = path.substring(0, semiIdx);
+        }
+        if (path.length() > 1 && path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
         }
         return path;
     }

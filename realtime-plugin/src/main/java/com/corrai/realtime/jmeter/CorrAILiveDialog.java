@@ -1,6 +1,7 @@
 package com.corrai.realtime.jmeter;
 
 import com.corrai.realtime.jmeter.LiveModels.CorrelationSummary;
+import com.corrai.realtime.jmeter.LiveModels.ParameterSpec;
 import com.corrai.realtime.jmeter.LiveModels.RealtimeFilterConfig;
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -32,6 +33,7 @@ import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
 import javax.swing.JSplitPane;
+import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
@@ -52,7 +54,7 @@ public final class CorrAILiveDialog extends JDialog
     private static final long serialVersionUID = 1L;
     private static CorrAILiveDialog instance;
 
-    private final RealTimeCorrelationController controller =
+    private final transient RealTimeCorrelationController controller =
             RealTimeCorrelationController.getInstance();
 
     private final JButton startButton = new JButton("\u25B6 Start");
@@ -62,7 +64,7 @@ public final class CorrAILiveDialog extends JDialog
     private final JLabel statusBadge =
             new JLabel("Auto-Armed \u2014 Start JMeter's HTTP(S) Recorder normally (or click Start)");
     private final JLabel countersLabel =
-            new JLabel("Kept: 0  |  Filtered: 0  |  Correlations: 0  |  Params: 0");
+            new JLabel("Kept: 0  |  Filtered: 0  |  Dynamic (dc_*): 0  |  Parameterized (dp_*): 0");
     private final JCheckBox autoArmCheck =
             new JCheckBox("Auto-correlate when JMeter Recorder starts", true);
     private final JToggleButton settingsToggle = new JToggleButton("\u2699 Settings");
@@ -89,10 +91,12 @@ public final class CorrAILiveDialog extends JDialog
     private final JCheckBox preferCssBoundaryCheck =
             new JCheckBox("Prefer CSS / Boundary", true);
     private final JCheckBox correlateCookiesCheck =
-            new JCheckBox("Correlate Cookies", false);
+            new JCheckBox("Correlate Cookies", true);
 
     private final CorrelationTableModel tableModel = new CorrelationTableModel();
     private final JTable table = new JTable(tableModel);
+    private final ParameterTableModel paramTableModel = new ParameterTableModel();
+    private final JTable paramTable = new JTable(paramTableModel);
     private final JTextArea logArea = new JTextArea(7, 60);
 
     private final JButton revertButton = new JButton("Revert Selected");
@@ -202,21 +206,30 @@ public final class CorrAILiveDialog extends JDialog
 
         root.add(topContainer, BorderLayout.NORTH);
 
-        // Center split: Live Correlations table + Live Log
+        // Center split: Separate Dynamic Correlations & Parameterized Values tabs + Live Log
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
         table.setFillsViewportHeight(true);
         table.setRowHeight(22);
 
         JScrollPane tableScroll = new JScrollPane(table);
-        tableScroll.setBorder(BorderFactory.createTitledBorder("Detected Dynamic Correlations"));
+
+        paramTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        paramTable.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
+        paramTable.setFillsViewportHeight(true);
+        paramTable.setRowHeight(22);
+        JScrollPane paramScroll = new JScrollPane(paramTable);
+
+        JTabbedPane detectionTabs = new JTabbedPane();
+        detectionTabs.addTab("Dynamic Correlations (dc_*)", tableScroll);
+        detectionTabs.addTab("Parameterized Values (dp_*)", paramScroll);
 
         logArea.setEditable(false);
         logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         JScrollPane logScroll = new JScrollPane(logArea);
         logScroll.setBorder(BorderFactory.createTitledBorder("Real-Time Activity Log"));
 
-        JSplitPane splitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableScroll, logScroll);
+        JSplitPane splitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT, detectionTabs, logScroll);
         splitPane.setResizeWeight(0.66);
         splitPane.setDividerLocation(260);
         root.add(splitPane, BorderLayout.CENTER);
@@ -418,6 +431,10 @@ public final class CorrAILiveDialog extends JDialog
                         ? "{tg}_T{nn}_R{seq}"
                         : samplerPatternField.getText().trim();
         cfg.paramMode = String.valueOf(paramModeCombo.getSelectedItem());
+        RealtimeFilterConfig existingCfg = controller.getFilterConfig();
+        if (existingCfg != null && existingCfg.csvFilename != null && !existingCfg.csvFilename.isEmpty()) {
+            cfg.csvFilename = existingCfg.csvFilename;
+        }
         cfg.autoParameterize = autoParamCheck.isSelected();
         cfg.autoNaming = autoNamingCheck.isSelected();
         cfg.removeFilteredSamplers = removeFilteredCheck.isSelected();
@@ -538,10 +555,12 @@ public final class CorrAILiveDialog extends JDialog
         List<CorrelationSummary> corrs = controller.getCorrelationsSnapshot();
         tableModel.setRows(corrs);
 
-        int paramCount = controller.getParametersSnapshot().size();
+        List<ParameterSpec> params = controller.getParametersSnapshot();
+        paramTableModel.setRows(params);
+        int paramCount = params.size();
         countersLabel.setText(
                 String.format(
-                        "Kept: %d  |  Filtered: %d  |  Correlations: %d  |  Params: %d",
+                        "Kept: %d  |  Filtered: %d  |  Dynamic (dc_*): %d  |  Parameterized (dp_*): %d",
                         controller.getKeptCount(),
                         controller.getFilteredCount(),
                         corrs.size(),
@@ -617,7 +636,7 @@ public final class CorrAILiveDialog extends JDialog
         private static final String[] COLUMNS = {
             "Var Name", "Extractor", "Expression / Boundary", "Source", "Sample Value", "Used In", "Conf"
         };
-        private List<CorrelationSummary> rows = new ArrayList<>();
+        private transient List<CorrelationSummary> rows = new ArrayList<>();
 
         public void setRows(List<CorrelationSummary> newRows) {
             this.rows = new ArrayList<>(newRows);
@@ -678,6 +697,62 @@ public final class CorrAILiveDialog extends JDialog
                     return RealTimeCorrelationController.getInstance().formatUsedLabels(c);
                 case 6:
                     return String.format("%.0f%%", c.confidence * 100.0);
+                default:
+                    return "";
+            }
+        }
+    }
+
+    private static final class ParameterTableModel extends AbstractTableModel {
+        private static final long serialVersionUID = 1L;
+        private static final String[] COLUMNS = {
+            "Var Name", "Classification", "Sample Value", "Used In", "Detection Reason"
+        };
+        private transient List<ParameterSpec> rows = new ArrayList<>();
+
+        public void setRows(List<ParameterSpec> newRows) {
+            this.rows = new ArrayList<>(newRows);
+            fireTableDataChanged();
+        }
+
+        @Override
+        public int getRowCount() {
+            return rows.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return COLUMNS.length;
+        }
+
+        @Override
+        public String getColumnName(int column) {
+            return COLUMNS[column];
+        }
+
+        @Override
+        public Object getValueAt(int rowIndex, int columnIndex) {
+            ParameterSpec p = rows.get(rowIndex);
+            switch (columnIndex) {
+                case 0:
+                    return "${" + p.field + "}";
+                case 1:
+                    return "Parameterized";
+                case 2:
+                    return p.run1Value;
+                case 3:
+                    if (p.usedInRequests == null || p.usedInRequests.isEmpty()) {
+                        return "-";
+                    }
+                    List<String> parts = new ArrayList<>();
+                    for (Integer idx : p.usedInRequests) {
+                        if (idx != null) {
+                            parts.add("#" + idx);
+                        }
+                    }
+                    return String.join(", ", parts);
+                case 4:
+                    return p.reason;
                 default:
                     return "";
             }

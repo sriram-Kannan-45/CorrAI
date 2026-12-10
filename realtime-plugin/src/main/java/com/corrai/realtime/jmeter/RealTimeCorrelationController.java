@@ -30,7 +30,6 @@ import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.event.TreeModelEvent;
 import javax.swing.event.TreeModelListener;
-import javax.swing.tree.TreeNode;
 import org.apache.jmeter.control.LoopController;
 import org.apache.jmeter.exceptions.IllegalUserActionException;
 import org.apache.jmeter.gui.GuiPackage;
@@ -446,14 +445,16 @@ public final class RealTimeCorrelationController {
         this.activeTreeModel = treeModel;
 
         clearSessionData();
-        mutator.stashRecordingConflictingUdvs(treeModel, liveSessionState);
-        appendLog("Starting Python CorrAI real-time engine...");
-        engineClient.start(exeOverride, configOverride, filterConfig);
-        appendLog("Connected to Python engine (" + engineClient.getExecutableDisplay() + ")");
+        synchronized (engineStartLock) {
+            mutator.stashRecordingConflictingUdvs(treeModel, liveSessionState);
+            appendLog("Starting Python CorrAI real-time engine...");
+            engineClient.start(exeOverride, configOverride, filterConfig);
+            appendLog("Connected to Python engine (" + engineClient.getExecutableDisplay() + ")");
 
-        ensureAnalysisExecutor();
-        this.recordingActive = true;
-        this.stopInProgress = false;
+            ensureAnalysisExecutor();
+            this.recordingActive = true;
+            this.stopInProgress = false;
+        }
 
         try {
             if (isProxyRunning(setup.proxyControl)) {
@@ -577,6 +578,8 @@ public final class RealTimeCorrelationController {
                 });
         if (recordingActive || engineClient.isRunning()) {
             onRecordingStopped();
+        } else {
+            stopInProgress = false;
         }
         appendLog("Recording stopped.");
         notifyStateChanged();
@@ -806,9 +809,11 @@ public final class RealTimeCorrelationController {
                                 ext.varName));
             }
             for (ReplacementSpec rep : resp.replacements) {
+                String kindTag = rep.isParameter ? "[param]" : (rep.isClientFunction ? "[fn]" : "[dynamic]");
                 appendLog(
                         String.format(
-                                "  -> %s %s in %s.%s on [%s] with %s",
+                                "  %s -> %s %s in %s.%s on [%s] with %s",
+                                kindTag,
                                 rep.isParameter ? "parameterized" : "replaced",
                                 shorten(rep.literalValue, 22),
                                 rep.location,
@@ -846,6 +851,16 @@ public final class RealTimeCorrelationController {
         int count = mutator.revertCorrelation(model, correlationId, mutationHistory);
         CorrelationSummary removed = correlationsById.remove(correlationId);
         if (removed != null) {
+            if (removed.varName != null) {
+                liveSessionState.correlatedVarValues.remove(removed.varName);
+            }
+            if (engineClient.isRunning()) {
+                try {
+                    engineClient.revertCorrelation(correlationId);
+                } catch (IOException ex) {
+                    appendLog("Warning syncing reverted correlation to Python: " + ex.getMessage());
+                }
+            }
             appendLog(
                     "Reverted correlation ${"
                             + removed.varName
@@ -1083,10 +1098,6 @@ public final class RealTimeCorrelationController {
                     TestElement.GUI_CLASS,
                     "org.apache.jmeter.protocol.http.proxy.gui.ProxyControlGui");
             pc.setProperty(TestElement.TEST_CLASS, ProxyControl.class.getName());
-            pc.setPort(port > 0 ? port : 8888);
-            pc.setCaptureHttpHeaders(true);
-            pc.setSamplerFollowRedirects(true);
-            pc.setUseKeepAlive(true);
             pc.setGroupingMode(0);
             proxyNode = treeModel.addComponent(pc, testPlanNode);
             pc.setPort(port > 0 ? port : 8888);
@@ -1108,9 +1119,9 @@ public final class RealTimeCorrelationController {
         } else if (userObj instanceof HTTPSamplerBase && recordingActive) {
             coordinator.onSamplerNodeInserted(treeModel, node);
         }
-        Enumeration<TreeNode> children = node.children();
+        Enumeration<?> children = node.children();
         while (children.hasMoreElements()) {
-            TreeNode child = children.nextElement();
+            Object child = children.nextElement();
             if (child instanceof JMeterTreeNode) {
                 inspectInsertedSubtree(treeModel, (JMeterTreeNode) child);
             }
@@ -1125,9 +1136,9 @@ public final class RealTimeCorrelationController {
             return;
         }
         try {
-            Enumeration<TreeNode> children = proxyNode.children();
+            Enumeration<?> children = proxyNode.children();
             while (children.hasMoreElements()) {
-                TreeNode child = children.nextElement();
+                Object child = children.nextElement();
                 if (child instanceof JMeterTreeNode
                         && ((JMeterTreeNode) child).getUserObject()
                                 instanceof CorrAIRecorderListener) {

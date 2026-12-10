@@ -212,6 +212,64 @@ correlation:
     - uuid
     - timestamp
     - date
+    - userid
+    - user_id
+    - account
+    - customer
+    - cust
+    - client
+    - cart
+    - quote
+    - lead
+    - deal
+    - case
+    - claim
+    - policy
+    - contract
+    - batch
+    - job
+    - task
+    - run
+    - workflow
+    - flow
+    - req
+    - request
+    - state
+    - ref
+    - num
+    - number
+    - uid
+    - sid
+    - cid
+    - oid
+    - pid
+    - tid
+    - aid
+    - eid
+    - gid
+    - mid
+    - rid
+    - doc
+    - file
+    - upload
+    - asset
+    - record
+    - entry
+    - entity
+    - handle
+    - cursor
+    - slug
+    - checksum
+    - digest
+    - fingerprint
+    - device
+    - org
+    - workspace
+    - project
+    - merchant
+    - member
+    - profile
+    - refresh
 
 realtime:
   enabled: true

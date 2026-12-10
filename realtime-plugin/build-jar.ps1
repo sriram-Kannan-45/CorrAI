@@ -58,7 +58,7 @@ if ($MainSources.Count -eq 0) {
     throw "No Java sources found under src\main\java."
 }
 
-& $JavacExe --release 8 -encoding UTF-8 -cp $JMeterCp -d $MainClasses $MainSources
+& $JavacExe --release 8 -Xlint:unchecked -Xlint:-options -encoding UTF-8 -cp $JMeterCp -d $MainClasses $MainSources
 if ($LASTEXITCODE -ne 0) {
     throw "javac failed with exit code $LASTEXITCODE."
 }
@@ -68,7 +68,16 @@ if (Test-Path $ResourceDir) {
     Copy-Item -Path (Join-Path $ResourceDir "*") -Destination $MainClasses -Recurse -Force
 }
 
-& $JarExe cf $JarPath -C $MainClasses .
+$ManifestPath = Join-Path $BuildDir "MANIFEST.MF"
+@"
+Manifest-Version: 1.0
+Implementation-Title: CorrAI Real-Time JMeter Auto-Correlation Plugin
+Implementation-Version: 0.1.0
+Implementation-Vendor: CorrAI
+
+"@ | Set-Content -Path $ManifestPath -Encoding ASCII
+
+& $JarExe cfm $JarPath $ManifestPath -C $MainClasses .
 if ($LASTEXITCODE -ne 0) {
     throw "jar packaging failed with exit code $LASTEXITCODE."
 }
@@ -83,7 +92,7 @@ if (-not $SkipTest) {
     $TestSources = @(Get-ChildItem -Path (Join-Path $PluginDir "src\test\java") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
     if ($TestSources.Count -gt 0) {
         $TestCp = "$JarPath;$JMeterCp"
-        & $JavacExe --release 8 -encoding UTF-8 -cp $TestCp -d $TestClasses $TestSources
+        & $JavacExe --release 8 -Xlint:unchecked -Xlint:-options -encoding UTF-8 -cp $TestCp -d $TestClasses $TestSources
         if ($LASTEXITCODE -ne 0) {
             throw "Test compilation failed with exit code $LASTEXITCODE."
         }

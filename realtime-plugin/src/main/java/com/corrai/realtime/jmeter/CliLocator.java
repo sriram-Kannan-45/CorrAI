@@ -83,20 +83,6 @@ public final class CliLocator {
             }
         }
 
-        // Also honor preference saved by the offline correlateiq plugin if present
-        try {
-            Preferences offlinePrefs = Preferences.userRoot().node("com/correlateiq/jmeter");
-            String offlineSaved = offlinePrefs.get(PREF_KEY_EXE, "");
-            if (offlineSaved != null && !offlineSaved.trim().isEmpty()) {
-                File resolved = resolveExecutableFromInput(new File(offlineSaved.trim()));
-                if (resolved != null) {
-                    candidates.add(resolved);
-                }
-            }
-        } catch (Exception ignored) {
-            // Optional cross-plugin lookup
-        }
-
         String envBin = System.getenv("CORRELATEIQ_BIN");
         if (envBin != null && !envBin.trim().isEmpty()) {
             File resolved = resolveExecutableFromInput(new File(envBin.trim()));

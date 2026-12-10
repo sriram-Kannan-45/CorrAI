@@ -1,4 +1,4 @@
-.PHONY: test lint jar
+.PHONY: test lint jar install
 
 test:
 	pytest -v
@@ -8,4 +8,7 @@ lint:
 	mypy correlateiq fixtures tests
 
 jar:
-	powershell -ExecutionPolicy Bypass -File jmeter-plugin/build-jar.ps1
+	powershell -ExecutionPolicy Bypass -File realtime-plugin/build-jar.ps1
+
+install:
+	powershell -ExecutionPolicy Bypass -File realtime-plugin/install-to-jmeter.ps1

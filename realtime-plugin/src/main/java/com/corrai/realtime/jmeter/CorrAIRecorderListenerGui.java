@@ -25,6 +25,7 @@ public class CorrAIRecorderListenerGui extends AbstractListenerGui {
             new JCheckBox("Auto-correlate live while recording", true);
     private final JLabel liveStatsLabel = new JLabel("Status: Idle");
 
+    @SuppressWarnings("this-escape")
     public CorrAIRecorderListenerGui() {
         super();
         initUi();

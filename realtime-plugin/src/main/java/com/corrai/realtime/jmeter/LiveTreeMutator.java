@@ -115,6 +115,7 @@ public final class LiveTreeMutator {
         public EndpointDefaultsSpec firstEndpointDefaults;
         public final List<ParameterSpec> latestParameters = new ArrayList<>();
         public final Map<String, String> stashedPlanUdvs = new LinkedHashMap<>();
+        public final Map<String, String> correlatedVarValues = new LinkedHashMap<>();
         public String lastUsersCsvWritten = "";
         public File csvBaseDirOverride;
 
@@ -128,6 +129,7 @@ public final class LiveTreeMutator {
             firstEndpointDefaults = null;
             latestParameters.clear();
             stashedPlanUdvs.clear();
+            correlatedVarValues.clear();
             lastUsersCsvWritten = "";
         }
     }
@@ -194,6 +196,11 @@ public final class LiveTreeMutator {
                     }
 
                     for (ExtractorSpec spec : response.addExtractors) {
+                        if (sessionState != null
+                                && spec.varName != null
+                                && sessionState.correlatedVarValues.containsKey(spec.varName)) {
+                            continue;
+                        }
                         JMeterTreeNode sourceNode = samplerNodesById.get(spec.sourceSampleId);
                         if (sourceNode == null) {
                             outcome.notes.add(
@@ -207,6 +214,11 @@ public final class LiveTreeMutator {
                         try {
                             JMeterTreeNode created = treeModel.addComponent(extractor, sourceNode);
                             if (created != null) {
+                                if (sessionState != null && spec.varName != null) {
+                                    sessionState.correlatedVarValues.put(
+                                            spec.varName,
+                                            findLiteralForVar(response.replacements, spec.varName));
+                                }
                                 outcome.extractorsAdded++;
                                 touchedNodes.add(sourceNode);
                                 history.add(
@@ -342,6 +354,18 @@ public final class LiveTreeMutator {
                         }
 
                         if (cfg != null && cfg.autoParameterize) {
+                            String rawPrefix =
+                                    (cfg.scriptPrefix == null || cfg.scriptPrefix.trim().isEmpty())
+                                            ? DEFAULT_SCRIPT_PREFIX
+                                            : cfg.scriptPrefix.trim();
+                            String tgVar =
+                                    sanitizeIdentifier(
+                                            state != null ? state.effectiveTgPrefix : rawPrefix,
+                                            DEFAULT_SCRIPT_PREFIX);
+                            changedPlan |= ensurePlanUdvIfMissing(plan, tgVar + "_thread", "1");
+                            changedPlan |= ensurePlanUdvIfMissing(plan, tgVar + "_iteration", "1");
+                            changedPlan |= ensurePlanUdvIfMissing(plan, "dp_rampup", "1");
+
                             EndpointDefaultsSpec ep =
                                     state != null ? state.firstEndpointDefaults : null;
                             if (ep != null && ep.host != null && !ep.host.isEmpty()) {
@@ -365,6 +389,36 @@ public final class LiveTreeMutator {
                                     changedPlan |= ensurePlanUdvIfMissing(plan, p.field, p.run1Value);
                                 }
                             }
+
+                            if (tgNode != null && tgNode.getUserObject() instanceof ThreadGroup) {
+                                ThreadGroup tg = (ThreadGroup) tgNode.getUserObject();
+                                boolean changedTg = false;
+                                String curThreads = tg.getPropertyAsString(ThreadGroup.NUM_THREADS);
+                                if ("1".equals(curThreads) || curThreads.isEmpty()) {
+                                    tg.setProperty(
+                                            ThreadGroup.NUM_THREADS, "${" + tgVar + "_thread}");
+                                    changedTg = true;
+                                }
+                                String curRamp = tg.getPropertyAsString(ThreadGroup.RAMP_TIME);
+                                if ("1".equals(curRamp) || curRamp.isEmpty()) {
+                                    tg.setProperty(ThreadGroup.RAMP_TIME, "${dp_rampup}");
+                                    changedTg = true;
+                                }
+                                if (tg.getSamplerController() instanceof LoopController) {
+                                    LoopController mc = (LoopController) tg.getSamplerController();
+                                    String curLoops = mc.getPropertyAsString(LoopController.LOOPS);
+                                    if ("1".equals(curLoops) || curLoops.isEmpty()) {
+                                        mc.setProperty(
+                                                LoopController.LOOPS, "${" + tgVar + "_iteration}");
+                                        changedTg = true;
+                                    }
+                                }
+                                if (changedTg) {
+                                    treeModel.nodeChanged(tgNode);
+                                }
+                            }
+
+                            scrubThreadControlVarsOutsideThreadGroup(treeModel, tgVar);
                         }
 
                         if (changedPlan) {
@@ -380,11 +434,265 @@ public final class LiveTreeMutator {
         return sweptCount[0];
     }
 
+    private static String findLiteralForVar(List<ReplacementSpec> replacements, String varName) {
+        if (replacements == null || varName == null) {
+            return "";
+        }
+        String needle = "${" + varName + "}";
+        for (ReplacementSpec rep : replacements) {
+            if (needle.equals(rep.replacement) && rep.literalValue != null) {
+                return rep.literalValue;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Belt-and-suspenders guard: ensures thread/rampup/iteration placeholders never appear
+     * anywhere in HTTP Samplers or Headers (they belong ONLY inside ThreadGroup).
+     */
+    private static void scrubThreadControlVarsOutsideThreadGroup(
+            JMeterTreeModel treeModel, String tgVar) {
+        if (treeModel == null) {
+            return;
+        }
+        String[] badRefs = {
+            "${" + tgVar + "_thread}",
+            "${" + tgVar + "_iteration}",
+            "${dp_rampup}",
+            "${SCR01_thread}",
+            "${SCR01_iteration}",
+            "${SER01_thread}",
+            "${SER01_iteration}"
+        };
+        for (JMeterTreeNode node : treeModel.getNodesOfType(HTTPSamplerBase.class)) {
+            if (!(node.getUserObject() instanceof HTTPSamplerBase)) {
+                continue;
+            }
+            HTTPSamplerBase sampler = (HTTPSamplerBase) node.getUserObject();
+            boolean changed = false;
+            String path = sampler.getPath();
+            if (path != null) {
+                String cleaned = replaceAllNeedles(path, badRefs, "1");
+                if (!cleaned.equals(path)) {
+                    sampler.setPath(cleaned);
+                    changed = true;
+                }
+            }
+            Arguments args = sampler.getArguments();
+            if (args != null) {
+                for (int i = 0; i < args.getArgumentCount(); i++) {
+                    Argument arg = args.getArgument(i);
+                    if (arg != null && arg.getValue() != null) {
+                        String val = arg.getValue();
+                        String cleaned = replaceAllNeedles(val, badRefs, "1");
+                        if (!cleaned.equals(val)) {
+                            arg.setValue(cleaned);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (changed) {
+                treeModel.nodeChanged(node);
+            }
+        }
+        for (JMeterTreeNode hNode : treeModel.getNodesOfType(HeaderManager.class)) {
+            if (!(hNode.getUserObject() instanceof HeaderManager)) {
+                continue;
+            }
+            HeaderManager hm = (HeaderManager) hNode.getUserObject();
+            boolean changed = false;
+            for (int i = 0; i < hm.size(); i++) {
+                Header hdr = hm.get(i);
+                if (hdr != null && hdr.getValue() != null) {
+                    String val = hdr.getValue();
+                    String cleaned = replaceAllNeedles(val, badRefs, "1");
+                    if (!cleaned.equals(val)) {
+                        hdr.setValue(cleaned);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                treeModel.nodeChanged(hNode);
+            }
+        }
+    }
+
+    private static final Pattern JSON_TOKEN_PATTERN =
+            Pattern.compile("\"(?:\\\\.|[^\"\\\\])*\"(?:\\s*:)?");
+
+    private static String replaceTokenSafely(String source, String needle, String replacement) {
+        if (source.equals(needle)) {
+            return replacement;
+        }
+        if (needle.length() < 8 && needle.matches("^[A-Za-z0-9_]+$")) {
+            return Pattern.compile("(?<![A-Za-z0-9_])" + Pattern.quote(needle) + "(?![A-Za-z0-9_])")
+                    .matcher(source)
+                    .replaceAll(java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        return source.replace(needle, replacement);
+    }
+
+    private static String replaceInJsonGap(String gap, List<String> needles, String replacement) {
+        if (gap == null || gap.isEmpty()) {
+            return gap;
+        }
+        String out = gap;
+        for (String needle : needles) {
+            if (needle != null && !needle.isEmpty() && out.contains(needle)) {
+                out = Pattern.compile(
+                                "(?<![A-Za-z0-9_.])"
+                                        + Pattern.quote(needle)
+                                        + "(?=\\s*(?:[,\\]\\}]|$))")
+                        .matcher(out)
+                        .replaceAll(java.util.regex.Matcher.quoteReplacement(replacement));
+            }
+        }
+        return out;
+    }
+
+    private static String unescapeJsonStringToken(String quotedToken) {
+        if (quotedToken == null || quotedToken.length() < 2) {
+            return quotedToken == null ? "" : quotedToken;
+        }
+        String inner = quotedToken.substring(1, quotedToken.length() - 1);
+        StringBuilder sb = new StringBuilder(inner.length());
+        for (int i = 0; i < inner.length(); i++) {
+            char ch = inner.charAt(i);
+            if (ch == '\\' && i + 1 < inner.length()) {
+                char next = inner.charAt(++i);
+                switch (next) {
+                    case '"':
+                        sb.append('"');
+                        break;
+                    case '\\':
+                        sb.append('\\');
+                        break;
+                    case '/':
+                        sb.append('/');
+                        break;
+                    case 'n':
+                        sb.append('\n');
+                        break;
+                    case 'r':
+                        sb.append('\r');
+                        break;
+                    case 't':
+                        sb.append('\t');
+                        break;
+                    case 'b':
+                        sb.append('\b');
+                        break;
+                    case 'f':
+                        sb.append('\f');
+                        break;
+                    default:
+                        sb.append(next);
+                        break;
+                }
+            } else {
+                sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String quoteJsonString(String value) {
+        StringBuilder sb = new StringBuilder(value.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch == '"') {
+                sb.append("\\\"");
+            } else if (ch == '\\') {
+                sb.append("\\\\");
+            } else if (ch == '\n') {
+                sb.append("\\n");
+            } else if (ch == '\r') {
+                sb.append("\\r");
+            } else if (ch == '\t') {
+                sb.append("\\t");
+            } else {
+                sb.append(ch);
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    private static String replaceInJsonBody(
+            String jsonText, List<String> needles, String replacement) {
+        if (jsonText == null || jsonText.isEmpty()) {
+            return jsonText;
+        }
+        java.util.regex.Matcher m = JSON_TOKEN_PATTERN.matcher(jsonText);
+        StringBuilder out = new StringBuilder(jsonText.length());
+        int last = 0;
+        while (m.find()) {
+            out.append(replaceInJsonGap(jsonText.substring(last, m.start()), needles, replacement));
+            String token = m.group();
+            if (token.trim().endsWith(":")) {
+                // Never modify JSON object keys
+                out.append(token);
+            } else {
+                String decoded = unescapeJsonStringToken(token);
+                boolean matchedExact = false;
+                for (String needle : needles) {
+                    if (decoded.equals(needle)) {
+                        out.append(quoteJsonString(replacement));
+                        matchedExact = true;
+                        break;
+                    }
+                }
+                if (!matchedExact) {
+                    String updated = decoded;
+                    String trimmedDec = decoded.trim();
+                    if (trimmedDec.startsWith("{") || trimmedDec.startsWith("[")) {
+                        String nested = replaceInJsonBody(decoded, needles, replacement);
+                        if (!nested.equals(decoded)) {
+                            updated = nested;
+                        }
+                    } else if (decoded.length() >= 8) {
+                        for (String needle : needles) {
+                            if (needle == null || needle.length() < 4 || !updated.contains(needle)) {
+                                continue;
+                            }
+                            if (updated.contains("Bearer " + needle)
+                                    || updated.contains("?" + needle)
+                                    || updated.contains("=" + needle)) {
+                                updated = updated.replace(needle, replacement);
+                            }
+                        }
+                    }
+                    out.append(updated.equals(decoded) ? token : quoteJsonString(updated));
+                }
+            }
+            last = m.end();
+        }
+        out.append(replaceInJsonGap(jsonText.substring(last), needles, replacement));
+        return out.toString();
+    }
+
+    private static String replaceAllNeedles(String src, String[] needles, String rep) {
+        String out = src;
+        for (String n : needles) {
+            if (n != null && !n.isEmpty() && out.contains(n)) {
+                out = out.replace(n, rep);
+            }
+        }
+        return out;
+    }
+
     private static boolean isCorrAiManagedPlanUdv(String name) {
         if (name == null || name.isEmpty()) {
             return false;
         }
-        return name.startsWith("dp_") && !"dp_rampup".equals(name);
+        return name.endsWith("_thread")
+                || name.endsWith("_iteration")
+                || "dp_rampup".equals(name)
+                || name.startsWith("dp_");
     }
 
     public static boolean isLikelyStaticAssetPath(String rawPathOrUrl) {
@@ -997,9 +1305,9 @@ public final class LiveTreeMutator {
         if (sourceNode == null || varName == null || varName.isEmpty()) {
             return false;
         }
-        Enumeration<TreeNode> children = sourceNode.children();
+        Enumeration<?> children = sourceNode.children();
         while (children.hasMoreElements()) {
-            TreeNode childObj = children.nextElement();
+            Object childObj = children.nextElement();
             if (!(childObj instanceof JMeterTreeNode)) {
                 continue;
             }
@@ -1078,9 +1386,36 @@ public final class LiveTreeMutator {
         if (path == null || path.isEmpty()) {
             return false;
         }
+        boolean isQueryLoc = "query".equalsIgnoreCase(rep.location);
         for (String needle : needles) {
-            if (!needle.isEmpty() && path.contains(needle) && !path.contains(rep.replacement)) {
-                sampler.setPath(path.replace(needle, rep.replacement));
+            if (needle.isEmpty() || !path.contains(needle) || needle.equals(rep.replacement)) {
+                continue;
+            }
+            String updated = path;
+            if (isQueryLoc && rep.fieldName != null && !rep.fieldName.isEmpty()) {
+                String kvNeedle = rep.fieldName + "=" + needle;
+                String kvRep = rep.fieldName + "=" + rep.replacement;
+                if (updated.contains(kvNeedle)) {
+                    updated = updated.replace(kvNeedle, kvRep);
+                }
+            }
+            if (updated.equals(path)) {
+                if (needle.matches("^[A-Za-z0-9_]+$")) {
+                    updated =
+                            Pattern.compile(
+                                            "(?<![A-Za-z0-9_])"
+                                                    + Pattern.quote(needle)
+                                                    + "(?![A-Za-z0-9_])")
+                                    .matcher(path)
+                                    .replaceAll(
+                                            java.util.regex.Matcher.quoteReplacement(
+                                                    rep.replacement));
+                } else {
+                    updated = replaceTokenSafely(path, needle, rep.replacement);
+                }
+            }
+            if (!updated.equals(path)) {
+                sampler.setPath(updated);
                 history.add(
                         new MutationRecord(
                                 rep.correlationId,
@@ -1128,32 +1463,60 @@ public final class LiveTreeMutator {
         }
 
         boolean changed = false;
+        boolean isJsonBodyLoc = "body_json".equalsIgnoreCase(rep.location);
         for (Argument arg : orderedArgs) {
             String current = arg.getValue();
             if (current == null || current.isEmpty()) {
                 continue;
             }
-            for (String needle : needles) {
-                if (!needle.isEmpty() && current.contains(needle)) {
-                    String updated = current.replace(needle, rep.replacement);
-                    if (!updated.equals(current)) {
-                        arg.setValue(updated);
-                        if (arg instanceof HTTPArgument && !rep.replacement.isEmpty()) {
-                            // Keep AlwaysEncoded intact unless replacement is raw body
+            String trimmed = current.trim();
+            boolean looksJson =
+                    (isJsonBodyLoc || sampler.getPostBodyRaw())
+                            && (trimmed.startsWith("{") || trimmed.startsWith("["));
+            if (looksJson) {
+                String updatedJson = replaceInJsonBody(current, needles, rep.replacement);
+                if (!updatedJson.equals(current)) {
+                    String matchedNeedle = needles.get(0);
+                    for (String n : needles) {
+                        if (n != null && !n.isEmpty() && current.contains(n)) {
+                            matchedNeedle = n;
+                            break;
                         }
-                        history.add(
-                                new MutationRecord(
-                                        rep.correlationId,
-                                        "ARGUMENT",
-                                        null,
-                                        targetNode,
-                                        sampler,
-                                        arg,
-                                        null,
-                                        rep.replacement,
-                                        needle));
-                        changed = true;
-                        break;
+                    }
+                    arg.setValue(updatedJson);
+                    history.add(
+                            new MutationRecord(
+                                    rep.correlationId,
+                                    "ARGUMENT",
+                                    null,
+                                    targetNode,
+                                    sampler,
+                                    arg,
+                                    null,
+                                    rep.replacement,
+                                    matchedNeedle));
+                    changed = true;
+                }
+            } else {
+                for (String needle : needles) {
+                    if (!needle.isEmpty() && current.contains(needle)) {
+                        String updated = replaceTokenSafely(current, needle, rep.replacement);
+                        if (!updated.equals(current)) {
+                            arg.setValue(updated);
+                            history.add(
+                                    new MutationRecord(
+                                            rep.correlationId,
+                                            "ARGUMENT",
+                                            null,
+                                            targetNode,
+                                            sampler,
+                                            arg,
+                                            null,
+                                            rep.replacement,
+                                            needle));
+                            changed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1171,9 +1534,9 @@ public final class LiveTreeMutator {
             List<MutationRecord> history) {
         boolean changed = false;
         boolean isCookie = "cookie".equalsIgnoreCase(rep.location);
-        Enumeration<TreeNode> children = targetNode.children();
+        Enumeration<?> children = targetNode.children();
         while (children.hasMoreElements()) {
-            TreeNode childObj = children.nextElement();
+            Object childObj = children.nextElement();
             if (!(childObj instanceof JMeterTreeNode)) {
                 continue;
             }

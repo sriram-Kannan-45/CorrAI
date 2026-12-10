@@ -702,9 +702,9 @@ def test_https_dp_port_443_options_filtered_multi_regex_comment_and_cli_inspect(
             "//elementProp[@elementType='Argument']"
         )
     }
-    assert "SCR01_thread" not in udv_map
-    assert "SCR01_iteration" not in udv_map
-    assert "dp_rampup" not in udv_map
+    assert udv_map["SCR01_thread"] == "1"
+    assert udv_map["SCR01_iteration"] == "1"
+    assert udv_map["dp_rampup"] == "1"
     assert udv_map["dp_protocol"] == "https"
     assert udv_map["dp_host"] == "portal.sunline.test"
     assert udv_map["dp_port"] == "443"

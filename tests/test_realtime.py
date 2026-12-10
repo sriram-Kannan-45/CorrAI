@@ -424,6 +424,8 @@ def test_realtime_ignores_simple_numbers_and_filters_images() -> None:
         response_data=(
             '<html><body><form>'
             '<input type="hidden" name="page" value="1" />'
+            '<input type="hidden" name="pad_id" value="0001" />'
+            '<input type="hidden" name="pad_ten" value="0010" />'
             '<input type="hidden" name="limit" value="10" />'
             '<input type="hidden" name="code" value="250" />'
             '<input type="text" name="country" value="India" />'
@@ -438,7 +440,7 @@ def test_realtime_ignores_simple_numbers_and_filters_images() -> None:
         t=30,
         label="/search",
         rc="200",
-        url=f"{host}/search?page=1&limit=10&code=250&country=India&flag=plain",
+        url=f"{host}/search?page=1&pad_id=0001&pad_ten=0010&limit=10&code=250&country=India&flag=plain",
         method="GET",
         request_header_raw=base_hdr,
         response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
@@ -449,4 +451,388 @@ def test_realtime_ignores_simple_numbers_and_filters_images() -> None:
     assert r_next.add_extractors == []
     assert r_next.replacements == []
     assert session.correlations == []
+
+
+def test_realtime_deduplicates_already_correlated_var_and_value() -> None:
+    session = RealTimeSession(CorrelateConfig.load())
+    host = "https://shop.example.local"
+    base_hdr = "Host: shop.example.local\nContent-Type: application/json\n"
+
+    # 1. Response 0 returns bookingId = BKG90210
+    s0 = LiveSamplePayload(
+        sample_id="s0",
+        ts=1700000000000,
+        t=20,
+        label="/create",
+        rc="200",
+        url=f"{host}/api/create",
+        method="POST",
+        request_header_raw=base_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"bookingId":"BKG90210"}',
+    )
+    assert session.process_sample(s0).kept is True
+
+    # 2. Request 1 uses BKG90210 AND Response 1 echoes it under a different key ("refCode")
+    s1 = LiveSamplePayload(
+        sample_id="s1",
+        ts=1700000000200,
+        t=25,
+        label="/confirm",
+        rc="200",
+        url=f"{host}/api/confirm",
+        method="POST",
+        query_string='{"bookingId":"BKG90210"}',
+        request_header_raw=base_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"refCode":"BKG90210","status":"ok"}',
+    )
+    r1 = session.process_sample(s1)
+    assert len(r1.add_extractors) == 1
+    assert r1.add_extractors[0].var_name == "dc_booking_id"
+    assert len(session.correlations) == 1
+    assert session._correlated_var_values["dc_booking_id"] == "BKG90210"
+
+    # 3. Request 2 uses BKG90210 again (even in a different param name) -> MUST NOT correlate again!
+    s2 = LiveSamplePayload(
+        sample_id="s2",
+        ts=1700000000400,
+        t=20,
+        label="/receipt",
+        rc="200",
+        url=f"{host}/api/receipt?refCode=BKG90210",
+        method="GET",
+        request_header_raw=base_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"done":true}',
+    )
+    r2 = session.process_sample(s2)
+    assert r2.add_extractors == []
+    assert len(session.correlations) == 1
+    assert len(r2.replacements) == 1
+    assert r2.replacements[0].replacement == "${dc_booking_id}"
+
+
+def test_realtime_post_response_correlates_into_subsequent_request_body() -> None:
+    session = RealTimeSession(CorrelateConfig.load())
+    host = "https://shop.example.local"
+    json_hdr = "Host: shop.example.local\nContent-Type: application/json\n"
+
+    # 1. POST /api/auth returns JSON with userId, accountNo, and nested sessionRef
+    s_auth = LiveSamplePayload(
+        sample_id="p_auth",
+        ts=1700000000000,
+        t=30,
+        label="/api/auth",
+        rc="200",
+        url=f"{host}/api/auth",
+        method="POST",
+        query_string='{"username":"alice","password":"secret99"}',
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data=(
+            '{"userId":"482910","accountNo":"ACC-7721","profile":{"sessionRef":"sess_991a2b"}}'
+        ),
+    )
+    assert session.process_sample(s_auth).kept is True
+
+    # 2. POST /api/raw-token returns a bare text token body
+    s_raw = LiveSamplePayload(
+        sample_id="p_raw",
+        ts=1700000000200,
+        t=18,
+        label="/api/raw-token",
+        rc="200",
+        url=f"{host}/api/raw-token",
+        method="POST",
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: text/plain\n",
+        response_data="RAW_POST_TOK_55",
+    )
+    assert session.process_sample(s_raw).kept is True
+
+    # 3. POST /api/orders sends 4 response values in JSON body + user param + 2-digit number
+    s_order = LiveSamplePayload(
+        sample_id="p_order",
+        ts=1700000000400,
+        t=40,
+        label="/api/orders",
+        rc="201",
+        url=f"{host}/api/orders",
+        method="POST",
+        query_string=(
+            '{"userId":"482910","accountNo":"ACC-7721",'
+            '"sessionRef":"sess_991a2b","token":"RAW_POST_TOK_55",'
+            '"username":"alice","count":10}'
+        ),
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 201 Created\nContent-Type: application/json\n",
+        response_data='{"status":"created"}',
+    )
+    r_order = session.process_sample(s_order)
+    rep_by_field = {rep.field_name: rep.replacement for rep in r_order.replacements}
+    assert rep_by_field["userId"] == "${dc_user_id}"
+    assert rep_by_field["accountNo"] == "${dc_account_no}"
+    assert rep_by_field["sessionRef"] == "${dc_session_ref}"
+    assert rep_by_field["token"] == "${dc_token}"
+    assert rep_by_field["username"] == "${dp_username}"
+    assert "count" not in rep_by_field
+    assert len(r_order.add_extractors) == 4
+
+
+def test_realtime_demoblaze_auth_token_into_cookie_json_body() -> None:
+    session = RealTimeSession(CorrelateConfig.load())
+    host = "https://api.demoblaze.com"
+    json_hdr = "Host: api.demoblaze.com\nContent-Type: application/json\n"
+
+    # 1. POST /login returns JSON scalar string `"Auth_token: YWRtaW4xNzk3NDM0\n"`
+    s_login = LiveSamplePayload(
+        sample_id="db_login",
+        ts=1700000000000,
+        t=25,
+        label="/login",
+        rc="200",
+        url=f"{host}/login",
+        method="POST",
+        query_string='{"username":"admin","password":"secret"}',
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='"Auth_token: YWRtaW4xNzk3NDM0\\n"',
+    )
+    assert session.process_sample(s_login).kept is True
+
+    # 2. POST /viewcart sends `"tokenp_=YWRtaW4xNzk3NDM0"` inside JSON body (and in Cookie)
+    s_cart = LiveSamplePayload(
+        sample_id="db_cart",
+        ts=1700000000200,
+        t=30,
+        label="/viewcart",
+        rc="200",
+        url=f"{host}/viewcart",
+        method="POST",
+        query_string='{"cookie":"tokenp_=YWRtaW4xNzk3NDM0","flag":true}',
+        request_header_raw=json_hdr + "Cookie: user=admin; tokenp_=YWRtaW4xNzk3NDM0\n",
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"Items":[]}',
+    )
+    r_cart = session.process_sample(s_cart)
+    assert len(r_cart.add_extractors) == 1
+    assert r_cart.add_extractors[0].var_name == "dc_auth_token"
+    assert any(
+        rep.location == "body_json"
+        and rep.literal_value == "YWRtaW4xNzk3NDM0"
+        and rep.replacement == "${dc_auth_token}"
+        for rep in r_cart.replacements
+    )
+    assert '"tokenp_=${dc_auth_token}"' in session.kept_requests[-1].body
+
+
+def test_realtime_response_first_and_cross_request_parameterization() -> None:
+    session = RealTimeSession(CorrelateConfig.load())
+    host = "https://shop.example.local"
+    json_hdr = "Host: shop.example.local\nContent-Type: application/json\n"
+
+    # 0. GET /init returns server sessionToken + csrf (and plain static word "enterprise")
+    s0 = LiveSamplePayload(
+        sample_id="s0",
+        ts=1700000000000,
+        t=20,
+        label="/init",
+        rc="200",
+        url=f"{host}/api/init",
+        method="GET",
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"sessionToken":"SESS_889900","csrf":"CSRF_445566","plan":"enterprise"}',
+    )
+    assert session.process_sample(s0).kept is True
+
+    # 1. POST /cart sends dynamic sessionToken PLUS client values never in any prior response:
+    #    couponCode="SPRING2026" and productSku="SKU-9001" (not in hardcoded user-input field list)
+    s1 = LiveSamplePayload(
+        sample_id="s1",
+        ts=1700000000200,
+        t=30,
+        label="/cart",
+        rc="200",
+        url=f"{host}/api/cart",
+        method="POST",
+        query_string=(
+            '{"sessionToken":"SESS_889900","couponCode":"SPRING2026",'
+            '"productSku":"SKU-9001","plan":"enterprise"}'
+        ),
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        # Echoes both SESS_889900 and client-originated SPRING2026
+        response_data='{"altSession":"SESS_889900","echoCoupon":"SPRING2026"}',
+    )
+    r1 = session.process_sample(s1)
+    assert [e.var_name for e in r1.add_extractors] == ["dc_session_token"]
+    assert len(session.correlations) == 1
+    assert session.parameters == []
+
+    # 2. POST /checkout reuses SESS_889900 AND passes SPRING2026 + SKU-9001 from s1
+    s2 = LiveSamplePayload(
+        sample_id="s2",
+        ts=1700000000500,
+        t=35,
+        label="/checkout",
+        rc="200",
+        url=f"{host}/api/inventory/SKU-9001",
+        method="POST",
+        query_string='{"session":"SESS_889900","coupon":"SPRING2026","plan":"enterprise"}',
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"done":true}',
+    )
+    r2 = session.process_sample(s2)
+    # Correlation dictionary deduplicated: NO duplicate extractor for SESS_889900
+    assert r2.add_extractors == []
+    assert len(session.correlations) == 1
+    assert session.correlations[0].var_name == "dc_session_token"
+
+    # Parameterized values detected separately (dp_coupon_code, dp_product_sku)
+    param_fields = {p.field: p for p in session.parameters}
+    assert set(param_fields) == {"dp_coupon_code", "dp_product_sku"}
+    assert param_fields["dp_coupon_code"].run1_value == "SPRING2026"
+    assert param_fields["dp_coupon_code"].used_in_requests == [1, 2]
+    assert param_fields["dp_product_sku"].run1_value == "SKU-9001"
+    assert param_fields["dp_product_sku"].used_in_requests == [1, 2]
+
+    # Retroactive replacements emitted for s1 AND replacements emitted for s2
+    assert any(
+        rep.target_sample_id == "s1"
+        and rep.is_parameter
+        and rep.replacement == "${dp_coupon_code}"
+        for rep in r2.replacements
+    )
+    assert any(
+        rep.target_sample_id == "s1"
+        and rep.is_parameter
+        and rep.replacement == "${dp_product_sku}"
+        for rep in r2.replacements
+    )
+    assert any(
+        rep.target_sample_id == "s2"
+        and not rep.is_parameter
+        and rep.replacement == "${dc_session_token}"
+        for rep in r2.replacements
+    )
+    assert '"couponCode":"${dp_coupon_code}"' in session.kept_requests[1].body
+    assert '"productSku":"${dp_product_sku}"' in session.kept_requests[1].body
+    assert session.kept_requests[2].path == "/api/inventory/${dp_product_sku}"
+    # Low-signal "enterprise" from response history must NOT become a parameter
+    assert '"plan":"enterprise"' in session.kept_requests[2].body
+
+    # 3. GET /receipt reuses SPRING2026 under a different query key without duplicating parameter
+    s3 = LiveSamplePayload(
+        sample_id="s3",
+        ts=1700000000700,
+        t=20,
+        label="/receipt",
+        rc="200",
+        url=f"{host}/api/receipt?promo=SPRING2026",
+        method="GET",
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"ok":true}',
+    )
+    r3 = session.process_sample(s3)
+    assert len(session.parameters) == 2
+    assert any(
+        rep.is_parameter and rep.replacement == "${dp_coupon_code}"
+        for rep in r3.replacements
+    )
+
+
+def test_realtime_deduplicates_parameter_values_and_ignores_static_routes() -> None:
+    session = RealTimeSession(CorrelateConfig.load())
+    host = "https://shop.example.local"
+    json_hdr = "Host: shop.example.local\nContent-Type: application/json\n"
+
+    s0 = LiveSamplePayload(
+        sample_id="r0",
+        ts=1700000000000,
+        t=20,
+        label="/configuration/users",
+        rc="200",
+        url=f"{host}/api/v1/configuration/users",
+        method="POST",
+        query_string='{"username":"alice_99"}',
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"ok":true}',
+    )
+    s1 = LiveSamplePayload(
+        sample_id="r1",
+        ts=1700000000200,
+        t=20,
+        label="/configuration/roles",
+        rc="200",
+        url=f"{host}/api/v1/configuration/roles",
+        method="POST",
+        query_string='{"loginName":"alice_99"}',
+        request_header_raw=json_hdr,
+        response_header_raw="HTTP/1.1 200 OK\nContent-Type: application/json\n",
+        response_data='{"ok":true}',
+    )
+    session.process_sample(s0)
+    r1 = session.process_sample(s1)
+    assert len(session.parameters) == 1
+    assert session.parameters[0].field == "dp_username"
+    assert session.parameters[0].used_in_requests == [0, 1]
+    assert any(rep.replacement == "${dp_username}" and rep.is_parameter for rep in r1.replacements)
+    assert session.kept_requests[0].path == "/api/v1/configuration/users"
+    assert session.kept_requests[1].path == "/api/v1/configuration/roles"
+
+
+def test_ndjson_worker_revert_correlation_clears_session_dictionary() -> None:
+    commands = [
+        {"type": "start_session"},
+        {
+            "type": "process_sample",
+            "sample": {
+                "sample_id": "v0",
+                "ts": 1700000000000,
+                "t": 20,
+                "label": "/seed",
+                "rc": "200",
+                "url": "https://api.example.local/seed",
+                "method": "GET",
+                "request_header_raw": "Host: api.example.local\n",
+                "response_header_raw": "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                "response_data": '{"tok":"REV_TOK_1122"}',
+            },
+        },
+        {
+            "type": "process_sample",
+            "sample": {
+                "sample_id": "v1",
+                "ts": 1700000000100,
+                "t": 20,
+                "label": "/use",
+                "rc": "200",
+                "url": "https://api.example.local/use",
+                "method": "POST",
+                "query_string": '{"tok":"REV_TOK_1122"}',
+                "request_header_raw": "Host: api.example.local\nContent-Type: application/json\n",
+                "response_header_raw": "HTTP/1.1 200 OK\nContent-Type: application/json\n",
+                "response_data": '{"ok":true}',
+            },
+        },
+        {"type": "revert_correlation", "correlation_id": "rt_corr_0"},
+        {"type": "stop_session"},
+        {"type": "shutdown"},
+    ]
+    in_buf = io.StringIO("\n".join(json.dumps(c) for c in commands) + "\n")
+    out_buf = io.StringIO()
+    run_ndjson_worker(stdin=in_buf, stdout=out_buf)
+    frames = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    reverted_frame = next(f for f in frames if f["type"] == "correlation_reverted")
+    assert reverted_frame["reverted"] is True
+    stopped_frame = next(f for f in frames if f["type"] == "session_stopped")
+    assert stopped_frame["correlation_count"] == 0
+
+
+
 
